@@ -1,0 +1,15 @@
+{
+  "appId": "com.recurrente.app",
+  "appName": "Recurrente",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true,
+    "backgroundColor": "#f2f4f7",
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  }
+}

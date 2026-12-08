@@ -1,0 +1,34 @@
+{
+  "name": "recurrente-mobile",
+  "version": "3.0.0",
+  "description": "Recurrente — Aplicación móvil Android (Capacitor) para monitoreo de suscripciones con autenticación multiusuario, validaciones estrictas, almacenamiento offline-first y backend SQLite.",
+  "main": "server.js",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node test-api.js",
+    "cap:sync": "npx cap sync android",
+    "cap:open": "npx cap open android"
+  },
+  "keywords": [
+    "android",
+    "apk",
+    "capacitor",
+    "subscriptions",
+    "multi-user",
+    "offline-first",
+    "indexeddb",
+    "sqlite"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@capacitor/android": "^6.2.1",
+    "@capacitor/core": "^6.2.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.2.1"
+  }
+}
