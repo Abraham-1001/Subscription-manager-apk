@@ -37,7 +37,8 @@
       sort: 'next_payment'
     },
     editingId: null,
-    busy: false
+    busy: false,
+    notifPerm: 'Notification' in window ? Notification.permission : 'prompt'
   };
 
   /* ==================== Utilerías de negocio y formato ==================== */
@@ -404,6 +405,7 @@
       app.pays = data.payments || [];
       app.settings = data.settings || { ...Store.DEFAULT_SETTINGS };
       app.rates = await API.fetchExchangeRates(app.settings.base_currency, false);
+      await refreshNotificationPermission();
     } catch (err) {
       Err.handle('enterSession', err, { fallback: 'No se pudieron cargar tus datos.' });
       if (err.status === 401) {
@@ -997,7 +999,7 @@
   /* ---------- 4. Vista Ajustes y Cuenta (Settings — sin PWA) ---------- */
   function renderSettings(root) {
     const c = app.conn;
-    const notifPerm = 'Notification' in window ? Notification.permission : 'unsupported';
+    const notifPerm = app.notifPerm || ('Notification' in window ? Notification.permission : 'prompt');
     const notifBadge = notifPerm === 'granted'
       ? '<span class="pill pos">Permitidas</span>'
       : notifPerm === 'denied'
@@ -1448,18 +1450,57 @@
     toast('Respaldo JSON descargado.');
   }
 
+  function getNativeLocalNotifications() {
+    return window.Capacitor?.Plugins?.LocalNotifications || null;
+  }
+
+  async function refreshNotificationPermission() {
+    try {
+      const nativeNotif = getNativeLocalNotifications();
+      if (nativeNotif && typeof nativeNotif.checkPermissions === 'function') {
+        const res = await nativeNotif.checkPermissions();
+        app.notifPerm = res?.display || 'prompt';
+      } else if ('Notification' in window) {
+        app.notifPerm = Notification.permission;
+      } else {
+        app.notifPerm = 'unsupported';
+      }
+    } catch {
+      app.notifPerm = 'Notification' in window ? Notification.permission : 'unsupported';
+    }
+    return app.notifPerm;
+  }
+
+  async function requestNotificationPermission() {
+    const nativeNotif = getNativeLocalNotifications();
+    if (nativeNotif && typeof nativeNotif.requestPermissions === 'function') {
+      const res = await nativeNotif.requestPermissions();
+      app.notifPerm = res?.display || 'denied';
+      return app.notifPerm;
+    }
+    if ('Notification' in window) {
+      const perm = await Notification.requestPermission();
+      app.notifPerm = perm;
+      return perm;
+    }
+    app.notifPerm = 'unsupported';
+    return 'unsupported';
+  }
+
   async function toggleNotifications() {
     try {
-      if (!('Notification' in window)) {
-        toast('Las notificaciones del sistema no están disponibles en este visor.');
+      const curPerm = await refreshNotificationPermission();
+      if (curPerm === 'unsupported') {
+        toast('Las notificaciones del sistema no están disponibles en este dispositivo.');
         return;
       }
-      if (Notification.permission === 'denied') {
-        toast('Las notificaciones están bloqueadas en los permisos de la aplicación.', { isError: true });
+      if (curPerm === 'denied') {
+        toast('Notificaciones bloqueadas. Habilítalas en Ajustes del dispositivo → Aplicaciones → Recurrente.', { isError: true, duration: 5000 });
+        render();
         return;
       }
-      if (Notification.permission !== 'granted') {
-        const perm = await Notification.requestPermission();
+      if (curPerm !== 'granted') {
+        const perm = await requestNotificationPermission();
         if (perm !== 'granted') {
           toast('Permiso de notificaciones no concedido.');
           render();
@@ -1470,7 +1511,7 @@
       const res = await API.saveSettings({ ...app.settings, notifications_enabled: nextEnabled });
       app.settings = res.data;
       render();
-      toast(nextEnabled ? 'Recordatorios activados.' : 'Recordatorios desactivados.');
+      toast(nextEnabled ? 'Recordatorios activados con permiso del sistema.' : 'Recordatorios desactivados.');
     } catch (err) {
       Err.handle('toggleNotifications', err, { fallback: 'No se pudo cambiar la configuración de notificaciones.' });
     }
@@ -1482,19 +1523,39 @@
       const body = m.upcoming7.length
         ? `Tienes ${m.upcoming7.length} cobro(s) en los próximos 7 días por ${fmtMoney(m.upcoming7Total, m.base)}.`
         : `Tu gasto mensual estimado es de ${fmtMoney(m.monthlyTotal, m.base)}.`;
-      if ('Notification' in window && Notification.permission === 'granted') {
+
+      let perm = await refreshNotificationPermission();
+      if (perm !== 'granted' && perm !== 'denied' && perm !== 'unsupported') {
+        perm = await requestNotificationPermission();
+      }
+
+      const nativeNotif = getNativeLocalNotifications();
+      if (nativeNotif && perm === 'granted' && typeof nativeNotif.schedule === 'function') {
+        await nativeNotif.schedule({
+          notifications: [{
+            id: Math.floor(Date.now() % 1000000),
+            title: 'Recurrente · Recordatorio de cobros',
+            body,
+            schedule: { at: new Date(Date.now() + 800) }
+          }]
+        });
+        render();
+        toast('Notificación nativa de Android enviada.');
+        return;
+      }
+
+      if ('Notification' in window && perm === 'granted') {
         new Notification('Recurrente · Recordatorio de cobros', { body, icon: 'icon-192.png' });
+        render();
         toast('Notificación de prueba enviada.');
         return;
       }
-      if ('Notification' in window && Notification.permission === 'default') {
-        const perm = await Notification.requestPermission();
-        if (perm === 'granted') {
-          new Notification('Recurrente · Recordatorio de cobros', { body, icon: 'icon-192.png' });
-          toast('Notificación de prueba enviada.');
-          return;
-        }
+
+      if (perm === 'denied') {
+        toast('Permiso de notificaciones bloqueado en el sistema.', { isError: true });
+        return;
       }
+
       toast(body, { duration: 4800 });
     } catch (err) {
       Err.handle('sendTestNotification', err, { fallback: 'No se pudo mostrar la notificación de prueba.' });
@@ -1702,6 +1763,7 @@
     if (target.dataset.view) {
       app.view = target.dataset.view;
       setDrawerOpen(false);
+      if (app.view === 'settings') await refreshNotificationPermission();
       render();
       return;
     }
