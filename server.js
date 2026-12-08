@@ -4,7 +4,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { DatabaseSync } = require('node:sqlite');
+const { createDatabase } = require('./db');
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -14,14 +14,9 @@ const DATA_DIR = path.join(ROOT, 'data');
 const DB_PATH = process.env.DB_PATH || path.join(DATA_DIR, 'recurrente-mobile.db');
 const SESSION_DAYS = 30;
 
-fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+let db = null;
 
-/* ==================== Base de datos SQLite multiusuario ==================== */
-const db = new DatabaseSync(DB_PATH);
-db.exec('PRAGMA foreign_keys = ON;');
-db.exec('PRAGMA journal_mode = WAL;');
-
-/* ==================== Registro en vivo de eventos SQLite (SSE) ==================== */
+/* ==================== Registro en vivo de eventos DB (SSE) ==================== */
 const sseClients = new Set();
 const dbEvents = [];
 const MAX_DB_EVENTS = 80;
@@ -39,7 +34,7 @@ function notifyDbChange(action, table, summary, record = null) {
   dbEvents.push(evt);
   if (dbEvents.length > MAX_DB_EVENTS) dbEvents.shift();
 
-  console.log(`[SQLite] ${evt.timestamp} | ${action} ${table} | ${summary}`);
+  console.log(`[${db ? db.engine.toUpperCase() : 'DB'}] ${evt.timestamp} | ${action} ${table} | ${summary}`);
 
   if (sseClients.size > 0) {
     const chunk = `event: db-change\ndata: ${JSON.stringify(evt)}\n\n`;
@@ -53,82 +48,17 @@ function notifyDbChange(action, table, summary, record = null) {
   }
 }
 
-db.exec(`
-  CREATE TABLE IF NOT EXISTS users (
-    id            TEXT PRIMARY KEY,
-    name          TEXT NOT NULL CHECK (length(trim(name)) >= 2),
-    email         TEXT NOT NULL UNIQUE,
-    password_hash TEXT NOT NULL,
-    password_salt TEXT NOT NULL,
-    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS sessions (
-    token      TEXT PRIMARY KEY,
-    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    expires_at TEXT NOT NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS subscriptions (
-    id            TEXT PRIMARY KEY,
-    user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    name          TEXT NOT NULL CHECK (length(trim(name)) >= 2),
-    category      TEXT NOT NULL DEFAULT 'Otros',
-    amount        REAL NOT NULL CHECK (amount > 0),
-    currency      TEXT NOT NULL DEFAULT 'MXN' CHECK (currency IN ('MXN','USD','EUR')),
-    billing_cycle TEXT NOT NULL DEFAULT 'monthly' CHECK (billing_cycle IN ('weekly','monthly','quarterly','yearly')),
-    next_payment  TEXT NOT NULL,
-    status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','paused')),
-    notes         TEXT,
-    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS payments (
-    id              TEXT PRIMARY KEY,
-    user_id         TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    subscription_id TEXT REFERENCES subscriptions(id) ON DELETE CASCADE,
-    sub_name        TEXT NOT NULL,
-    category        TEXT NOT NULL DEFAULT 'Otros',
-    amount          REAL NOT NULL CHECK (amount >= 0),
-    currency        TEXT NOT NULL DEFAULT 'MXN' CHECK (currency IN ('MXN','USD','EUR')),
-    paid_at         TEXT NOT NULL,
-    created_at      TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS user_settings (
-    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    key        TEXT NOT NULL,
-    value      TEXT NOT NULL,
-    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-    PRIMARY KEY (user_id, key)
-  );
-
-  CREATE TABLE IF NOT EXISTS exchange_rates (
-    base       TEXT PRIMARY KEY,
-    rates_json TEXT NOT NULL,
-    source     TEXT NOT NULL,
-    fetched_at TEXT NOT NULL
-  );
-
-  CREATE INDEX IF NOT EXISTS idx_users_email ON users (email);
-  CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (user_id);
-  CREATE INDEX IF NOT EXISTS idx_subs_user_next ON subscriptions (user_id, next_payment);
-  CREATE INDEX IF NOT EXISTS idx_pays_user_date ON payments (user_id, paid_at DESC);
-  CREATE INDEX IF NOT EXISTS idx_pays_sub ON payments (subscription_id);
-`);
-
-function getDbSnapshot() {
-  const users = db.prepare('SELECT id, name, email, created_at, updated_at FROM users ORDER BY created_at DESC').all();
-  const subscriptions = db.prepare('SELECT * FROM subscriptions ORDER BY updated_at DESC, name ASC').all();
-  const payments = db.prepare('SELECT * FROM payments ORDER BY created_at DESC, paid_at DESC LIMIT 200').all();
-  const settings = db.prepare('SELECT user_id, key, value, updated_at FROM user_settings ORDER BY user_id ASC, key ASC').all();
-  const exchange_rates = db.prepare('SELECT * FROM exchange_rates ORDER BY fetched_at DESC').all();
+async function getDbSnapshot() {
+  const [users, subscriptions, payments, settings, exchange_rates] = await Promise.all([
+    db.all('SELECT id, name, email, created_at, updated_at FROM users ORDER BY created_at DESC'),
+    db.all('SELECT * FROM subscriptions ORDER BY updated_at DESC, name ASC'),
+    db.all('SELECT * FROM payments ORDER BY created_at DESC, paid_at DESC LIMIT 200'),
+    db.all('SELECT user_id, key, value, updated_at FROM user_settings ORDER BY user_id ASC, key ASC'),
+    db.all('SELECT * FROM exchange_rates ORDER BY fetched_at DESC')
+  ]);
   return {
-    database: path.basename(DB_PATH),
-    db_path: DB_PATH,
+    database: db.engine,
+    db_path: db.location,
     timestamp: new Date().toISOString(),
     counts: {
       users: users.length,
@@ -167,7 +97,6 @@ const DEFAULT_SETTINGS = {
   notifications_enabled: false
 };
 
-// Protección básica contra fuerza bruta en login/registro
 const authAttempts = new Map();
 function checkRateLimit(ip) {
   const now = Date.now();
@@ -198,29 +127,29 @@ function verifyPassword(password, salt, storedHash) {
   return crypto.timingSafeEqual(a, b);
 }
 
-function createSession(userId) {
+async function createSession(userId) {
   const token = crypto.randomBytes(32).toString('hex');
   const expiresAt = new Date(Date.now() + SESSION_DAYS * 86400 * 1000).toISOString();
-  db.prepare('INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)').run(token, userId, expiresAt);
+  await db.run('INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)', [token, userId, expiresAt]);
   return { token, expires_at: expiresAt };
 }
 
-function getAuthenticatedUser(req) {
+async function getAuthenticatedUser(req) {
   const header = String(req.headers.authorization || '');
   if (!header.startsWith('Bearer ')) return null;
   const token = header.slice(7).trim();
   if (!token || token.length < 16) return null;
 
-  const row = db.prepare(`
+  const row = await db.get(`
     SELECT u.id, u.name, u.email, u.created_at, s.token, s.expires_at
     FROM sessions s
     JOIN users u ON u.id = s.user_id
     WHERE s.token = ?
-  `).get(token);
+  `, [token]);
 
   if (!row) return null;
   if (Date.parse(row.expires_at) <= Date.now()) {
-    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    await db.run('DELETE FROM sessions WHERE token = ?', [token]);
     return null;
   }
   return {
@@ -405,17 +334,19 @@ function validateSettingsPatch(patch) {
   return { data: out };
 }
 
-/* ==================== Consultas aisladas por user_id ==================== */
-function ensureUserSettings(userId) {
-  const stmt = db.prepare('INSERT OR IGNORE INTO user_settings (user_id, key, value) VALUES (?, ?, ?)');
+/* ==================== Consultas portables (PostgreSQL y SQLite) ==================== */
+async function ensureUserSettings(userId) {
   for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
-    stmt.run(userId, k, JSON.stringify(v));
+    await db.run(
+      'INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?) ON CONFLICT (user_id, key) DO NOTHING',
+      [userId, k, JSON.stringify(v)]
+    );
   }
 }
 
-function getUserSettings(userId) {
-  ensureUserSettings(userId);
-  const rows = db.prepare('SELECT key, value FROM user_settings WHERE user_id = ?').all(userId);
+async function getUserSettings(userId) {
+  await ensureUserSettings(userId);
+  const rows = await db.all('SELECT key, value FROM user_settings WHERE user_id = ?', [userId]);
   const out = { ...DEFAULT_SETTINGS };
   for (const r of rows) {
     try { out[r.key] = JSON.parse(r.value); } catch { out[r.key] = r.value; }
@@ -423,31 +354,31 @@ function getUserSettings(userId) {
   return out;
 }
 
-function saveUserSettings(userId, validatedPatch) {
-  ensureUserSettings(userId);
-  const cur = getUserSettings(userId);
+async function saveUserSettings(userId, validatedPatch) {
+  await ensureUserSettings(userId);
+  const cur = await getUserSettings(userId);
   const next = { ...cur, ...validatedPatch };
-  const upsert = db.prepare(`
-    INSERT INTO user_settings (user_id, key, value, updated_at) VALUES (?, ?, ?, datetime('now'))
-    ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
-  `);
+  const now = new Date().toISOString();
   for (const [k, v] of Object.entries(next)) {
-    upsert.run(userId, k, JSON.stringify(v));
+    await db.run(`
+      INSERT INTO user_settings (user_id, key, value, updated_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT (user_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `, [userId, k, JSON.stringify(v), now]);
   }
   return next;
 }
 
-function listSubscriptions(userId) {
-  return db.prepare(`
+async function listSubscriptions(userId) {
+  return db.all(`
     SELECT id, name, category, amount, currency, billing_cycle, next_payment, status, notes, created_at, updated_at
     FROM subscriptions
     WHERE user_id = ?
     ORDER BY status ASC, next_payment ASC, name ASC
-  `).all(userId);
+  `, [userId]);
 }
 
-function listPayments(userId) {
-  return db.prepare(`
+async function listPayments(userId) {
+  return db.all(`
     SELECT p.id, p.subscription_id, COALESCE(s.name, p.sub_name) AS name,
            COALESCE(s.category, p.category) AS category, p.amount, p.currency, p.paid_at, p.created_at
     FROM payments p
@@ -455,22 +386,22 @@ function listPayments(userId) {
     WHERE p.user_id = ?
     ORDER BY p.paid_at DESC, p.created_at DESC
     LIMIT 200
-  `).all(userId);
+  `, [userId]);
 }
 
-function upsertSubscription(userId, sub) {
-  // Verificar que si el ID existe, pertenezca al usuario actual
-  const owner = db.prepare('SELECT user_id FROM subscriptions WHERE id = ?').get(sub.id);
+async function upsertSubscription(userId, sub) {
+  const owner = await db.get('SELECT user_id FROM subscriptions WHERE id = ?', [sub.id]);
   if (owner && owner.user_id !== userId) {
     const err = new Error('No tienes permiso para modificar esta suscripción.');
     err.status = 403;
     throw err;
   }
 
-  db.prepare(`
+  const now = new Date().toISOString();
+  await db.run(`
     INSERT INTO subscriptions (id, user_id, name, category, amount, currency, billing_cycle, next_payment, status, notes, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-    ON CONFLICT(id) DO UPDATE SET
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (id) DO UPDATE SET
       name = excluded.name,
       category = excluded.category,
       amount = excluded.amount,
@@ -479,43 +410,53 @@ function upsertSubscription(userId, sub) {
       next_payment = excluded.next_payment,
       status = excluded.status,
       notes = excluded.notes,
-      updated_at = datetime('now')
-  `).run(sub.id, userId, sub.name, sub.category, sub.amount, sub.currency, sub.billing_cycle, sub.next_payment, sub.status, sub.notes);
+      updated_at = excluded.updated_at
+  `, [sub.id, userId, sub.name, sub.category, sub.amount, sub.currency, sub.billing_cycle, sub.next_payment, sub.status, sub.notes, now]);
 
-  return db.prepare('SELECT id, name, category, amount, currency, billing_cycle, next_payment, status, notes, created_at, updated_at FROM subscriptions WHERE id = ? AND user_id = ?').get(sub.id, userId);
+  return db.get(
+    'SELECT id, name, category, amount, currency, billing_cycle, next_payment, status, notes, created_at, updated_at FROM subscriptions WHERE id = ? AND user_id = ?',
+    [sub.id, userId]
+  );
 }
 
-function registerPayment(userId, subId, customDate, paymentId) {
-  const sub = db.prepare('SELECT * FROM subscriptions WHERE id = ? AND user_id = ?').get(subId, userId);
+async function registerPayment(userId, subId, customDate, paymentId) {
+  const sub = await db.get('SELECT * FROM subscriptions WHERE id = ? AND user_id = ?', [subId, userId]);
   if (!sub) return null;
   const paidAt = isValidRealISODate(customDate) ? customDate : todayISO();
   const nextDate = addCycle(sub.next_payment, sub.billing_cycle);
   const pid = paymentId && typeof paymentId === 'string' && paymentId.length <= 64 ? paymentId : crypto.randomUUID();
+  const now = new Date().toISOString();
 
-  db.exec('BEGIN');
-  try {
-    db.prepare(`
-      INSERT OR REPLACE INTO payments (id, user_id, subscription_id, sub_name, category, amount, currency, paid_at)
+  await db.transaction(async (tx) => {
+    await tx.run(`
+      INSERT INTO payments (id, user_id, subscription_id, sub_name, category, amount, currency, paid_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(pid, userId, sub.id, sub.name, sub.category, sub.amount, sub.currency, paidAt);
-    db.prepare(`
-      UPDATE subscriptions SET next_payment = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?
-    `).run(nextDate, sub.id, userId);
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
-  return {
-    payment: db.prepare('SELECT id, subscription_id, sub_name AS name, category, amount, currency, paid_at, created_at FROM payments WHERE id = ? AND user_id = ?').get(pid, userId),
-    subscription: db.prepare('SELECT id, name, category, amount, currency, billing_cycle, next_payment, status, notes, created_at, updated_at FROM subscriptions WHERE id = ? AND user_id = ?').get(sub.id, userId)
-  };
+      ON CONFLICT (id) DO UPDATE SET
+        subscription_id = excluded.subscription_id,
+        sub_name = excluded.sub_name,
+        category = excluded.category,
+        amount = excluded.amount,
+        currency = excluded.currency,
+        paid_at = excluded.paid_at
+    `, [pid, userId, sub.id, sub.name, sub.category, sub.amount, sub.currency, paidAt]);
+
+    await tx.run(
+      'UPDATE subscriptions SET next_payment = ?, updated_at = ? WHERE id = ? AND user_id = ?',
+      [nextDate, now, sub.id, userId]
+    );
+  });
+
+  const [payment, subscription] = await Promise.all([
+    db.get('SELECT id, subscription_id, sub_name AS name, category, amount, currency, paid_at, created_at FROM payments WHERE id = ? AND user_id = ?', [pid, userId]),
+    db.get('SELECT id, name, category, amount, currency, billing_cycle, next_payment, status, notes, created_at, updated_at FROM subscriptions WHERE id = ? AND user_id = ?', [sub.id, userId])
+  ]);
+  return { payment, subscription };
 }
 
-function seedSampleDataForUser(userId) {
-  ensureUserSettings(userId);
-  db.prepare('DELETE FROM payments WHERE user_id = ?').run(userId);
-  db.prepare('DELETE FROM subscriptions WHERE user_id = ?').run(userId);
+async function seedSampleDataForUser(userId) {
+  await ensureUserSettings(userId);
+  await db.run('DELETE FROM payments WHERE user_id = ?', [userId]);
+  await db.run('DELETE FROM subscriptions WHERE user_id = ?', [userId]);
 
   const base = todayISO();
   const prefix = userId.slice(0, 8);
@@ -530,35 +471,38 @@ function seedSampleDataForUser(userId) {
     { id: `sub-${prefix}-gamepass`, name: 'Xbox Game Pass', category: 'Juegos', amount: 249.00, currency: 'MXN', billing_cycle: 'monthly', next_payment: shiftDays(base, 18), status: 'paused', notes: 'Pausada durante periodo de exámenes' }
   ];
 
-  const insSub = db.prepare(`
-    INSERT INTO subscriptions (id, user_id, name, category, amount, currency, billing_cycle, next_payment, status, notes)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  const insPay = db.prepare(`
-    INSERT INTO payments (id, user_id, subscription_id, sub_name, category, amount, currency, paid_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  for (const s of sampleSubs) {
-    insSub.run(s.id, userId, s.name, s.category, s.amount, s.currency, s.billing_cycle, s.next_payment, s.status, s.notes);
-  }
-
-  const monthlySubs = sampleSubs.filter((s) => s.status === 'active' && s.billing_cycle === 'monthly');
-  for (let monthsAgo = 1; monthsAgo <= 4; monthsAgo++) {
-    for (const s of monthlySubs) {
-      if (s.name === 'ChatGPT Plus' && monthsAgo > 2) continue;
-      if (s.name === 'GitHub Copilot Pro' && monthsAgo > 3) continue;
-      const payDate = shiftDays(s.next_payment, -30 * monthsAgo);
-      insPay.run(`pay-${s.id}-m${monthsAgo}`, userId, s.id, s.name, s.category, s.amount, s.currency, payDate);
+  await db.transaction(async (tx) => {
+    for (const s of sampleSubs) {
+      await tx.run(`
+        INSERT INTO subscriptions (id, user_id, name, category, amount, currency, billing_cycle, next_payment, status, notes)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `, [s.id, userId, s.name, s.category, s.amount, s.currency, s.billing_cycle, s.next_payment, s.status, s.notes]);
     }
-  }
-  insPay.run(`pay-${prefix}-icloud-cur`, userId, `sub-${prefix}-icloud`, 'iCloud+ 200 GB', 'Nube', 49.00, 'MXN', base);
+
+    const monthlySubs = sampleSubs.filter((s) => s.status === 'active' && s.billing_cycle === 'monthly');
+    for (let monthsAgo = 1; monthsAgo <= 4; monthsAgo++) {
+      for (const s of monthlySubs) {
+        if (s.name === 'ChatGPT Plus' && monthsAgo > 2) continue;
+        if (s.name === 'GitHub Copilot Pro' && monthsAgo > 3) continue;
+        const payDate = shiftDays(s.next_payment, -30 * monthsAgo);
+        await tx.run(`
+          INSERT INTO payments (id, user_id, subscription_id, sub_name, category, amount, currency, paid_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `, [`pay-${s.id}-m${monthsAgo}`, userId, s.id, s.name, s.category, s.amount, s.currency, payDate]);
+      }
+    }
+
+    await tx.run(`
+      INSERT INTO payments (id, user_id, subscription_id, sub_name, category, amount, currency, paid_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `, [`pay-${prefix}-icloud-cur`, userId, `sub-${prefix}-icloud`, 'iCloud+ 200 GB', 'Nube', 49.00, 'MXN', base]);
+  });
 }
 
 /* ==================== API externa de tipos de cambio ==================== */
 async function getExchangeRates(baseCurrency) {
   const base = VALID_CURRENCIES.has(baseCurrency) ? baseCurrency : 'MXN';
-  const cached = db.prepare('SELECT * FROM exchange_rates WHERE base = ?').get(base);
+  const cached = await db.get('SELECT * FROM exchange_rates WHERE base = ?', [base]);
   const now = Date.now();
   const ONE_HOUR = 3600 * 1000;
 
@@ -604,10 +548,10 @@ async function getExchangeRates(baseCurrency) {
       const rates = p.extract(json);
       if (rates && Number.isFinite(rates.MXN) && Number.isFinite(rates.USD) && Number.isFinite(rates.EUR)) {
         const fetchedAt = new Date().toISOString();
-        db.prepare(`
+        await db.run(`
           INSERT INTO exchange_rates (base, rates_json, source, fetched_at) VALUES (?, ?, ?, ?)
-          ON CONFLICT(base) DO UPDATE SET rates_json = excluded.rates_json, source = excluded.source, fetched_at = excluded.fetched_at
-        `).run(base, JSON.stringify(rates), p.name, fetchedAt);
+          ON CONFLICT (base) DO UPDATE SET rates_json = excluded.rates_json, source = excluded.source, fetched_at = excluded.fetched_at
+        `, [base, JSON.stringify(rates), p.name, fetchedAt]);
         notifyDbChange('UPSERT', 'exchange_rates', `Tasas base ${base} desde ${p.name}`, { base, rates, source: p.name });
         return { base, rates, source: p.name, fetched_at: fetchedAt, cached: false };
       }
@@ -747,18 +691,25 @@ async function handleAPI(req, res, url) {
     return res.end();
   }
 
+  if (!db) {
+    return sendJSON(res, 503, { error: 'La base de datos aún se está inicializando. Intenta en unos segundos.' });
+  }
+
   try {
     /* ---------- Endpoints públicos ---------- */
     if (method === 'GET' && pathname === '/api/health') {
-      const userCount = db.prepare('SELECT COUNT(*) AS c FROM users').get().c;
-      const subCount = db.prepare('SELECT COUNT(*) AS c FROM subscriptions').get().c;
+      const [uRow, sRow] = await Promise.all([
+        db.get('SELECT COUNT(*) AS c FROM users'),
+        db.get('SELECT COUNT(*) AS c FROM subscriptions')
+      ]);
       return sendJSON(res, 200, {
         status: 'ok',
         service: 'recurrente-mobile-api',
-        version: '3.0.0',
-        database: 'sqlite',
-        users: userCount,
-        subscriptions: subCount,
+        version: '3.1.0',
+        database: db.engine,
+        persistent: db.engine === 'postgresql',
+        users: Number(uRow?.c || 0),
+        subscriptions: Number(sRow?.c || 0),
         timestamp: new Date().toISOString()
       });
     }
@@ -770,7 +721,7 @@ async function handleAPI(req, res, url) {
     }
 
     if (method === 'GET' && pathname === '/api/db/snapshot') {
-      return sendJSON(res, 200, getDbSnapshot());
+      return sendJSON(res, 200, await getDbSnapshot());
     }
 
     if (method === 'GET' && pathname === '/api/db/stream') {
@@ -807,21 +758,21 @@ async function handleAPI(req, res, url) {
         return sendJSON(res, 400, { error: 'Las contraseñas no coinciden.', field: 'confirm_password' });
       }
 
-      const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(eRes.value);
+      const existing = await db.get('SELECT id FROM users WHERE email = ?', [eRes.value]);
       if (existing) {
         return sendJSON(res, 409, { error: 'Ya existe una cuenta registrada con este correo.', field: 'email' });
       }
 
       const id = crypto.randomUUID();
       const { salt, hash } = hashPassword(pRes.value);
-      db.prepare(`
-        INSERT INTO users (id, name, email, password_hash, password_salt)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(id, nRes.value, eRes.value, hash, salt);
-      ensureUserSettings(id);
+      await db.run(
+        'INSERT INTO users (id, name, email, password_hash, password_salt) VALUES (?, ?, ?, ?, ?)',
+        [id, nRes.value, eRes.value, hash, salt]
+      );
+      await ensureUserSettings(id);
 
-      const session = createSession(id);
-      const user = db.prepare('SELECT id, name, email, created_at FROM users WHERE id = ?').get(id);
+      const session = await createSession(id);
+      const user = await db.get('SELECT id, name, email, created_at FROM users WHERE id = ?', [id]);
       notifyDbChange('INSERT', 'users', `Nuevo usuario: ${user.name} (${user.email})`, user);
       return sendJSON(res, 201, { user, token: session.token, expires_at: session.expires_at });
     }
@@ -838,18 +789,18 @@ async function handleAPI(req, res, url) {
         return sendJSON(res, 400, { error: 'Ingresa tu contraseña.', field: 'password' });
       }
 
-      const record = db.prepare('SELECT * FROM users WHERE email = ?').get(eRes.value);
+      const record = await db.get('SELECT * FROM users WHERE email = ?', [eRes.value]);
       if (!record || !verifyPassword(pass, record.password_salt, record.password_hash)) {
         return sendJSON(res, 401, { error: 'Correo o contraseña incorrectos.' });
       }
 
-      const session = createSession(record.id);
+      const session = await createSession(record.id);
       const user = { id: record.id, name: record.name, email: record.email, created_at: record.created_at };
       return sendJSON(res, 200, { user, token: session.token, expires_at: session.expires_at });
     }
 
     /* ---------- Middleware: Rutas protegidas por sesión ---------- */
-    const auth = getAuthenticatedUser(req);
+    const auth = await getAuthenticatedUser(req);
     if (!auth) {
       return sendJSON(res, 401, { error: 'Sesión no válida o expirada. Inicia sesión nuevamente.' });
     }
@@ -860,13 +811,13 @@ async function handleAPI(req, res, url) {
     }
 
     if (method === 'POST' && pathname === '/api/auth/logout') {
-      db.prepare('DELETE FROM sessions WHERE token = ?').run(auth.token);
+      await db.run('DELETE FROM sessions WHERE token = ?', [auth.token]);
       return sendJSON(res, 200, { ok: true });
     }
 
     if (method === 'PUT' && pathname === '/api/auth/profile') {
       const body = await readBody(req);
-      const record = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+      const record = await db.get('SELECT * FROM users WHERE id = ?', [userId]);
       if (!record) return sendJSON(res, 404, { error: 'Usuario no encontrado.' });
 
       let nextName = record.name;
@@ -895,26 +846,26 @@ async function handleAPI(req, res, url) {
         nextHash = hashed.hash;
       }
 
-      db.prepare(`
-        UPDATE users SET name = ?, password_hash = ?, password_salt = ?, updated_at = datetime('now')
-        WHERE id = ?
-      `).run(nextName, nextHash, nextSalt, userId);
+      await db.run(
+        'UPDATE users SET name = ?, password_hash = ?, password_salt = ?, updated_at = ? WHERE id = ?',
+        [nextName, nextHash, nextSalt, new Date().toISOString(), userId]
+      );
 
-      const updated = db.prepare('SELECT id, name, email, created_at FROM users WHERE id = ?').get(userId);
+      const updated = await db.get('SELECT id, name, email, created_at FROM users WHERE id = ?', [userId]);
       notifyDbChange('UPDATE', 'users', `Perfil actualizado: ${updated.name}`, updated);
       return sendJSON(res, 200, { user: updated });
     }
 
     /* ---------- Suscripciones del usuario ---------- */
     if (method === 'GET' && pathname === '/api/subscriptions') {
-      return sendJSON(res, 200, { data: listSubscriptions(userId) });
+      return sendJSON(res, 200, { data: await listSubscriptions(userId) });
     }
 
     if (method === 'POST' && pathname === '/api/subscriptions') {
       const body = await readBody(req);
       const { data, error, field } = validateSubscription(body, false);
       if (error) return sendJSON(res, 400, { error, field });
-      const saved = upsertSubscription(userId, data);
+      const saved = await upsertSubscription(userId, data);
       notifyDbChange('INSERT', 'subscriptions', `[${auth.user.email}] ${saved.name} · ${saved.amount} ${saved.currency}`, saved);
       return sendJSON(res, 201, { data: saved });
     }
@@ -926,13 +877,13 @@ async function handleAPI(req, res, url) {
         const body = await readBody(req);
         const { data, error, field } = validateSubscription({ ...body, id }, true);
         if (error) return sendJSON(res, 400, { error, field });
-        const saved = upsertSubscription(userId, data);
+        const saved = await upsertSubscription(userId, data);
         notifyDbChange('UPDATE', 'subscriptions', `[${auth.user.email}] ${saved.name} · ${saved.amount} ${saved.currency}`, saved);
         return sendJSON(res, 200, { data: saved });
       }
       if (method === 'DELETE') {
-        const prev = db.prepare('SELECT id, name, amount, currency FROM subscriptions WHERE id = ? AND user_id = ?').get(id, userId);
-        const info = db.prepare('DELETE FROM subscriptions WHERE id = ? AND user_id = ?').run(id, userId);
+        const prev = await db.get('SELECT id, name, amount, currency FROM subscriptions WHERE id = ? AND user_id = ?', [id, userId]);
+        const info = await db.run('DELETE FROM subscriptions WHERE id = ? AND user_id = ?', [id, userId]);
         if (info.changes > 0) {
           notifyDbChange('DELETE', 'subscriptions', `[${auth.user.email}] ${prev ? prev.name : id}`, prev || { id });
         }
@@ -944,7 +895,7 @@ async function handleAPI(req, res, url) {
     if (paySubMatch && method === 'POST') {
       const id = decodeURIComponent(paySubMatch[1]);
       const body = await readBody(req);
-      const result = registerPayment(userId, id, body.paid_at, body.payment_id);
+      const result = await registerPayment(userId, id, body.paid_at, body.payment_id);
       if (!result) return sendJSON(res, 404, { error: 'Suscripción no encontrada.' });
       notifyDbChange('INSERT', 'payments', `[${auth.user.email}] ${result.payment.name} · ${result.payment.amount} ${result.payment.currency}`, result.payment);
       return sendJSON(res, 201, { data: result });
@@ -952,14 +903,14 @@ async function handleAPI(req, res, url) {
 
     /* ---------- Pagos del usuario ---------- */
     if (method === 'GET' && pathname === '/api/payments') {
-      return sendJSON(res, 200, { data: listPayments(userId) });
+      return sendJSON(res, 200, { data: await listPayments(userId) });
     }
 
     const payDelMatch = pathname.match(/^\/api\/payments\/([^/]+)$/);
     if (payDelMatch && method === 'DELETE') {
       const id = decodeURIComponent(payDelMatch[1]);
-      const prev = db.prepare('SELECT id, sub_name, amount, currency, paid_at FROM payments WHERE id = ? AND user_id = ?').get(id, userId);
-      const info = db.prepare('DELETE FROM payments WHERE id = ? AND user_id = ?').run(id, userId);
+      const prev = await db.get('SELECT id, sub_name, amount, currency, paid_at FROM payments WHERE id = ? AND user_id = ?', [id, userId]);
+      const info = await db.run('DELETE FROM payments WHERE id = ? AND user_id = ?', [id, userId]);
       if (info.changes > 0) {
         notifyDbChange('DELETE', 'payments', `[${auth.user.email}] ${prev ? prev.sub_name : id}`, prev || { id });
       }
@@ -968,14 +919,14 @@ async function handleAPI(req, res, url) {
 
     /* ---------- Preferencias del usuario ---------- */
     if (method === 'GET' && pathname === '/api/settings') {
-      return sendJSON(res, 200, { data: getUserSettings(userId) });
+      return sendJSON(res, 200, { data: await getUserSettings(userId) });
     }
 
     if (method === 'PUT' && pathname === '/api/settings') {
       const body = await readBody(req);
       const { data, error, field } = validateSettingsPatch(body);
       if (error) return sendJSON(res, 400, { error, field });
-      const saved = saveUserSettings(userId, data);
+      const saved = await saveUserSettings(userId, data);
       notifyDbChange('UPDATE', 'user_settings', `[${auth.user.email}] ${saved.base_currency} · Presupuesto ${saved.monthly_budget}`, saved);
       return sendJSON(res, 200, { data: saved });
     }
@@ -991,21 +942,21 @@ async function handleAPI(req, res, url) {
           if (op.type === 'UPSERT_SUB') {
             const { data, error } = validateSubscription(op.payload, false);
             if (error) { results.push({ queueId: op.queueId, ok: false, error }); continue; }
-            upsertSubscription(userId, data);
+            await upsertSubscription(userId, data);
             results.push({ queueId: op.queueId, ok: true });
           } else if (op.type === 'DELETE_SUB') {
-            db.prepare('DELETE FROM subscriptions WHERE id = ? AND user_id = ?').run(op.payload?.id, userId);
+            await db.run('DELETE FROM subscriptions WHERE id = ? AND user_id = ?', [op.payload?.id, userId]);
             results.push({ queueId: op.queueId, ok: true });
           } else if (op.type === 'PAY_SUB') {
-            registerPayment(userId, op.payload?.subscription_id, op.payload?.paid_at, op.payload?.payment_id);
+            await registerPayment(userId, op.payload?.subscription_id, op.payload?.paid_at, op.payload?.payment_id);
             results.push({ queueId: op.queueId, ok: true });
           } else if (op.type === 'DELETE_PAY') {
-            db.prepare('DELETE FROM payments WHERE id = ? AND user_id = ?').run(op.payload?.id, userId);
+            await db.run('DELETE FROM payments WHERE id = ? AND user_id = ?', [op.payload?.id, userId]);
             results.push({ queueId: op.queueId, ok: true });
           } else if (op.type === 'UPDATE_SETTINGS') {
             const { data, error } = validateSettingsPatch(op.payload || {});
             if (error) { results.push({ queueId: op.queueId, ok: false, error }); continue; }
-            saveUserSettings(userId, data);
+            await saveUserSettings(userId, data);
             results.push({ queueId: op.queueId, ok: true });
           } else {
             results.push({ queueId: op.queueId, ok: false, error: 'Operación desconocida.' });
@@ -1015,14 +966,16 @@ async function handleAPI(req, res, url) {
         }
       }
 
+      const [subscriptions, payments, settings] = await Promise.all([
+        listSubscriptions(userId),
+        listPayments(userId),
+        getUserSettings(userId)
+      ]);
+
       return sendJSON(res, 200, {
         processed: results.length,
         results,
-        snapshot: {
-          subscriptions: listSubscriptions(userId),
-          payments: listPayments(userId),
-          settings: getUserSettings(userId)
-        },
+        snapshot: { subscriptions, payments, settings },
         synced_at: new Date().toISOString()
       });
     }
@@ -1030,9 +983,11 @@ async function handleAPI(req, res, url) {
     /* ---------- Exportación / Semilla / Reset del usuario ---------- */
     if (method === 'GET' && pathname === '/api/export') {
       const format = (searchParams.get('format') || 'json').toLowerCase();
-      const subs = listSubscriptions(userId);
-      const pays = listPayments(userId);
-      const settings = getUserSettings(userId);
+      const [subs, pays, settings] = await Promise.all([
+        listSubscriptions(userId),
+        listPayments(userId),
+        getUserSettings(userId)
+      ]);
 
       if (format === 'csv') {
         const header = 'Nombre,Categoría,Monto,Moneda,Frecuencia,Próximo cobro,Estado,Notas';
@@ -1058,23 +1013,24 @@ async function handleAPI(req, res, url) {
     }
 
     if (method === 'POST' && pathname === '/api/seed') {
-      seedSampleDataForUser(userId);
+      await seedSampleDataForUser(userId);
       notifyDbChange('SEED', 'subscriptions', `[${auth.user.email}] Datos de ejemplo cargados`);
-      return sendJSON(res, 200, {
-        subscriptions: listSubscriptions(userId),
-        payments: listPayments(userId),
-        settings: getUserSettings(userId)
-      });
+      const [subscriptions, payments, settings] = await Promise.all([
+        listSubscriptions(userId),
+        listPayments(userId),
+        getUserSettings(userId)
+      ]);
+      return sendJSON(res, 200, { subscriptions, payments, settings });
     }
 
     if (method === 'POST' && pathname === '/api/reset') {
-      db.prepare('DELETE FROM payments WHERE user_id = ?').run(userId);
-      db.prepare('DELETE FROM subscriptions WHERE user_id = ?').run(userId);
+      await db.run('DELETE FROM payments WHERE user_id = ?', [userId]);
+      await db.run('DELETE FROM subscriptions WHERE user_id = ?', [userId]);
       notifyDbChange('RESET', 'subscriptions', `[${auth.user.email}] Suscripciones y pagos vaciados`);
       return sendJSON(res, 200, {
         subscriptions: [],
         payments: [],
-        settings: getUserSettings(userId)
+        settings: await getUserSettings(userId)
       });
     }
 
@@ -1103,11 +1059,25 @@ const server = http.createServer((req, res) => {
   }
 });
 
-if (require.main === module) {
-  server.listen(PORT, HOST, () => {
-    console.log(`Recurrente Mobile API activa en http://localhost:${PORT}`);
-    console.log(`Base de datos SQLite: ${DB_PATH}`);
-  });
+async function init() {
+  if (!db) {
+    db = await createDatabase({ dbPath: DB_PATH });
+  }
+  return db;
 }
 
-module.exports = { server, db };
+if (require.main === module) {
+  init()
+    .then(() => {
+      server.listen(PORT, HOST, () => {
+        console.log(`Recurrente Mobile API activa en http://localhost:${PORT}`);
+        console.log(`Base de datos activa: ${db.label} (${db.location})`);
+      });
+    })
+    .catch((err) => {
+      console.error('[Fatal DB Init Error]', err);
+      process.exit(1);
+    });
+}
+
+module.exports = { server, init, getDb: () => db };

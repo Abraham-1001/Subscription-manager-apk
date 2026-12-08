@@ -6,10 +6,12 @@ const path = require('node:path');
 const fs = require('node:fs');
 
 // Usar base de datos temporal aislada para no tocar datos reales
+delete process.env.DATABASE_URL;
 const tempDb = path.join(os.tmpdir(), `recurrente-mobile-test-${Date.now()}.db`);
 process.env.DB_PATH = tempDb;
 
-const { server, db } = require('./server');
+const { server, init, getDb } = require('./server');
+const { toPgParams } = require('./db');
 
 async function req(baseUrl, pathname, options = {}) {
   const res = await fetch(`${baseUrl}${pathname}`, {
@@ -26,6 +28,7 @@ async function req(baseUrl, pathname, options = {}) {
 }
 
 async function run() {
+  await init();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   const BASE = `http://127.0.0.1:${port}`;
@@ -45,11 +48,16 @@ async function run() {
   console.log('\nEjecutando pruebas de Recurrente Mobile (Auth, Aislamiento, Validaciones, Errores, Sin PWA)...\n');
 
   try {
-    await test('GET /api/health responde OK (versión 3.0.0)', async () => {
+    await test('Adaptador PostgreSQL convierte placeholders ? a $1, $2, $3', async () => {
+      const converted = toPgParams('SELECT * FROM users WHERE email = ? AND id = ? LIMIT ?');
+      assert.equal(converted, 'SELECT * FROM users WHERE email = $1 AND id = $2 LIMIT $3');
+    });
+
+    await test('GET /api/health responde OK (versión 3.1.0)', async () => {
       const r = await req(BASE, '/api/health');
       assert.equal(r.status, 200);
       assert.equal(r.json.status, 'ok');
-      assert.equal(r.json.version, '3.0.0');
+      assert.equal(r.json.version, '3.1.0');
     });
 
     await test('Archivos PWA eliminados: /manifest.json y /sw.js devuelven 404', async () => {
@@ -270,7 +278,8 @@ async function run() {
     console.log(`\nTodas las pruebas pasaron correctamente (${passed}/${passed}).\n`);
   } finally {
     server.close();
-    db.close();
+    const activeDb = getDb();
+    if (activeDb) await activeDb.close();
     for (const suffix of ['', '-wal', '-shm']) {
       try { fs.unlinkSync(tempDb + suffix); } catch {}
     }

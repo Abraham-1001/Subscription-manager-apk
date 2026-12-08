@@ -103,7 +103,7 @@
 
   async function apiFetch(endpoint, options = {}) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), options.timeout || 6000);
+    const timeout = setTimeout(() => controller.abort(), options.timeout || 15000);
     const headers = {
       'Content-Type': 'application/json',
       ...(options.headers || {})
@@ -165,10 +165,11 @@
       return 'local';
     }
     try {
-      const health = await apiFetch('/api/health', { timeout: 2500, skipAuth: true });
+      const health = await apiFetch('/api/health', { timeout: 6000, skipAuth: true });
       if (health && health.status === 'ok') {
         state.mode = 'api';
-        state.serverVersion = health.version || '3.0.0';
+        state.serverVersion = health.version || '3.1.0';
+        state.serverDb = health.database || 'cloud';
         emit();
         return 'api';
       }

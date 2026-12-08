@@ -338,7 +338,7 @@
       dot.className = 'status-dot';
       txt.textContent = app.conn.apiBase
         ? `Servidor conectado: ${app.conn.apiBase}`
-        : 'Conectado al servidor SQLite local';
+        : 'Conectado al servidor backend';
     } else if (!app.conn.online) {
       dot.className = 'status-dot offline';
       txt.textContent = 'Sin conexión · Las cuentas se guardan localmente en el dispositivo';
@@ -462,7 +462,9 @@
       syncBtn.hidden = true;
     } else {
       dot.className = 'status-dot';
-      const engine = c.mode === 'api' ? 'Servidor SQLite' : 'Dispositivo local';
+      const engine = c.mode === 'api'
+        ? (c.serverDb === 'postgresql' ? 'PostgreSQL nube' : 'Servidor API')
+        : 'Dispositivo local';
       label.textContent = c.pendingCount > 0 ? `En línea · ${c.pendingCount} pend.` : `En línea · ${engine}`;
       meta.textContent = c.lastSync ? `Sincronizado ${fmtShortTime(c.lastSync)}` : 'Almacenamiento por usuario listo';
       syncBtn.hidden = !(c.pendingCount > 0 && c.mode === 'api');
@@ -1011,7 +1013,7 @@
         : '<span class="pill">Sin activar</span>';
 
     const engineName = c.mode === 'api'
-      ? 'Servidor Node.js + SQLite'
+      ? (c.serverDb === 'postgresql' ? 'PostgreSQL en la nube (Persistente)' : 'Servidor Node.js (API)')
       : 'Almacenamiento local (IndexedDB)';
 
     root.innerHTML = `

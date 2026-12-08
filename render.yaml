@@ -3,9 +3,11 @@ services:
     name: recurrente-mobile-api
     runtime: node
     plan: free
-    buildCommand: ""
+    buildCommand: npm install --omit=dev
     startCommand: node server.js
     healthCheckPath: /api/health
     envVars:
       - key: NODE_VERSION
         value: 22.14.0
+      - key: DATABASE_URL
+        sync: false

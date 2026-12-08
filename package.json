@@ -1,7 +1,7 @@
 {
   "name": "recurrente-mobile",
-  "version": "3.0.0",
-  "description": "Recurrente — Aplicación móvil Android (Capacitor) para monitoreo de suscripciones con autenticación multiusuario, validaciones estrictas, almacenamiento offline-first y backend SQLite.",
+  "version": "3.1.0",
+  "description": "Recurrente — Aplicación móvil Android (Capacitor) con autenticación multiusuario, validaciones estrictas, almacenamiento offline y backend PostgreSQL persistente (Neon/Supabase) + SQLite local.",
   "main": "server.js",
   "engines": {
     "node": ">=22.5.0"
@@ -19,16 +19,17 @@
     "capacitor",
     "subscriptions",
     "multi-user",
-    "offline-first",
-    "indexeddb",
-    "sqlite"
+    "postgresql",
+    "neon",
+    "offline-first"
   ],
   "license": "MIT",
   "dependencies": {
-    "@capacitor/android": "^6.2.1",
-    "@capacitor/core": "^6.2.1"
+    "pg": "^8.13.1"
   },
   "devDependencies": {
-    "@capacitor/cli": "^6.2.1"
+    "@capacitor/android": "^6.2.1",
+    "@capacitor/cli": "^6.2.1",
+    "@capacitor/core": "^6.2.1"
   }
 }
