@@ -211,22 +211,6 @@
     return { ok: true, value };
   }
 
-  function validateServerUrl(raw) {
-    const value = String(raw ?? '').trim().replace(/\/+$/, '');
-    if (!value) return { ok: true, value: '' };
-    if (value.length > 200) return { ok: false, error: 'La URL es demasiado larga (máximo 200 caracteres).' };
-    try {
-      const parsed = new URL(value);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        return { ok: false, error: 'La URL debe comenzar con https:// o http://.' };
-      }
-      if (!parsed.hostname) return { ok: false, error: 'Ingresa un dominio o IP válidos.' };
-      return { ok: true, value: parsed.origin + parsed.pathname.replace(/\/+$/, '') };
-    } catch {
-      return { ok: false, error: 'URL inválida. Ejemplo: https://tu-app.onrender.com' };
-    }
-  }
-
   /* ==================== Helper visual para errores en campos ==================== */
   function setFieldError(inputEl, errorEl, message) {
     if (inputEl) {
@@ -281,7 +265,6 @@
     validateISODate,
     validateNotes,
     validateSelect,
-    validateServerUrl,
     setFieldError,
     clearFormErrors
   };

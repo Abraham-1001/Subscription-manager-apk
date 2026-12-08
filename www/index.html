@@ -132,20 +132,8 @@
       <div class="auth-footer">
         <div class="auth-mode-pill" id="auth-mode-status">
           <span class="status-dot" id="auth-mode-dot"></span>
-          <span id="auth-mode-text">Verificando modo de almacenamiento…</span>
+          <span id="auth-mode-text">Conectando con el servidor…</span>
         </div>
-        <button class="card-link" id="auth-server-toggle" type="button">Configurar servidor remoto (opcional)</button>
-        <form class="auth-server-box" id="auth-server-form" novalidate hidden>
-          <div class="field">
-            <label for="auth-api-url">URL del servidor backend (vacío = solo local)</label>
-            <input class="input" id="auth-api-url" name="api_url" type="url" maxlength="200" placeholder="https://tu-app.onrender.com">
-            <span class="field-msg-error" id="err-auth-api-url" role="alert"></span>
-          </div>
-          <div class="auth-server-actions">
-            <button class="btn btn-sm btn-primary" type="submit">Guardar servidor</button>
-            <button class="btn btn-sm" id="auth-server-clear" type="button">Usar solo local</button>
-          </div>
-        </form>
       </div>
     </div>
   </section>

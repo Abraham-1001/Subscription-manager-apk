@@ -2006,21 +2006,6 @@ dialog.modal::backdrop {
   color: var(--muted);
 }
 
-.auth-server-box {
-  display: grid;
-  gap: 10px;
-  padding: 12px;
-  border-radius: var(--radius-control);
-  background: var(--ground);
-  border: 1px solid var(--border);
-}
-
-.auth-server-actions {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
 .toast-item.is-error {
   background: #831c1e;
   color: #ffffff;

@@ -328,23 +328,17 @@
   function updateAuthConnectionBadge() {
     const dot = $('#auth-mode-dot');
     const txt = $('#auth-mode-text');
-    const urlInput = $('#auth-api-url');
-    if (urlInput && document.activeElement !== urlInput) {
-      urlInput.value = API.getServerUrl();
-    }
     if (!dot || !txt) return;
 
-    if (app.conn.mode === 'api') {
-      dot.className = 'status-dot';
-      txt.textContent = app.conn.apiBase
-        ? `Servidor conectado: ${app.conn.apiBase}`
-        : 'Conectado al servidor backend';
-    } else if (!app.conn.online) {
+    if (!app.conn.online) {
       dot.className = 'status-dot offline';
-      txt.textContent = 'Sin conexión · Las cuentas se guardan localmente en el dispositivo';
-    } else {
+      txt.textContent = 'Sin conexión a internet · Conéctate para iniciar sesión';
+    } else if (app.conn.serverReady) {
       dot.className = 'status-dot';
-      txt.textContent = 'Modo local en dispositivo · Datos privados por usuario en IndexedDB';
+      txt.textContent = 'Conectado a la nube · Tus datos se sincronizan automáticamente';
+    } else {
+      dot.className = 'status-dot syncing';
+      txt.textContent = 'Conectando con el servidor en la nube…';
     }
   }
 
@@ -462,12 +456,10 @@
       syncBtn.hidden = true;
     } else {
       dot.className = 'status-dot';
-      const engine = c.mode === 'api'
-        ? (c.serverDb === 'postgresql' ? 'PostgreSQL nube' : 'Servidor API')
-        : 'Dispositivo local';
+      const engine = c.serverDb === 'postgresql' ? 'Nube persistente' : 'Servidor API';
       label.textContent = c.pendingCount > 0 ? `En línea · ${c.pendingCount} pend.` : `En línea · ${engine}`;
-      meta.textContent = c.lastSync ? `Sincronizado ${fmtShortTime(c.lastSync)}` : 'Almacenamiento por usuario listo';
-      syncBtn.hidden = !(c.pendingCount > 0 && c.mode === 'api');
+      meta.textContent = c.lastSync ? `Sincronizado ${fmtShortTime(c.lastSync)}` : 'Cuenta sincronizada';
+      syncBtn.hidden = !(c.pendingCount > 0);
     }
 
     offlineBanner.hidden = c.online;
@@ -1012,15 +1004,15 @@
         ? '<span class="pill neg">Bloqueadas</span>'
         : '<span class="pill">Sin activar</span>';
 
-    const engineName = c.mode === 'api'
-      ? (c.serverDb === 'postgresql' ? 'PostgreSQL en la nube (Persistente)' : 'Servidor Node.js (API)')
-      : 'Almacenamiento local (IndexedDB)';
+    const engineName = c.serverDb === 'postgresql'
+      ? 'PostgreSQL en la nube (Persistente)'
+      : 'Servidor en la nube';
 
     root.innerHTML = `
       <div class="title-row">
         <div class="title-block">
           <h1>Ajustes y cuenta</h1>
-          <p class="title-finding">Perfil de usuario, presupuesto mensual, conexión con servidor y respaldos.</p>
+          <p class="title-finding">Perfil de usuario, presupuesto mensual, alertas y respaldos de tu cuenta.</p>
         </div>
       </div>
 
@@ -1134,8 +1126,8 @@
 
         <section class="settings-row" aria-labelledby="set-data-h">
           <div class="settings-label">
-            <h2 id="set-data-h">Servidor, almacenamiento y respaldos</h2>
-            <p>Conecta opcionalmente tu propio servidor Node.js + SQLite para sincronizar tu cuenta entre dispositivos o trabaja 100% local en el APK.</p>
+            <h2 id="set-data-h">Sincronización y respaldos</h2>
+            <p>Estado de sincronización de tu cuenta en la nube, exportación de datos y opciones de reinicio.</p>
           </div>
           <div class="settings-panel">
             <div class="diag-grid">
@@ -1144,12 +1136,12 @@
                 <strong>${esc(app.user.email)}</strong>
               </div>
               <div class="diag-item">
-                <span>Motor de datos</span>
+                <span>Almacenamiento</span>
                 <strong>${esc(engineName)}</strong>
               </div>
               <div class="diag-item">
                 <span>Conectividad</span>
-                <strong>${c.online ? 'En línea' : 'Sin conexión (Local)'}</strong>
+                <strong>${c.online ? 'En línea' : 'Sin conexión (Caché local)'}</strong>
               </div>
               <div class="diag-item">
                 <span>Cola pendiente</span>
@@ -1157,24 +1149,16 @@
               </div>
             </div>
 
-            <form id="server-settings-form" novalidate style="display:grid;gap:10px;padding-top:8px;border-top:1px solid var(--rule);">
-              <div class="field">
-                <label for="s-api-url">URL del servidor remoto (opcional)</label>
-                <input class="input" id="s-api-url" name="api_url" type="url" maxlength="200" value="${esc(API.getServerUrl())}" placeholder="Ej. https://tu-app.onrender.com (vacío = solo local)">
-                <span class="field-msg-error" id="err-s-api-url" role="alert"></span>
-              </div>
-              <div class="settings-actions">
-                <button class="btn btn-sm" type="submit">Guardar servidor</button>
-                <button class="btn btn-sm" type="button" data-action="sync-now">Sincronizar ahora</button>
-                <button class="btn btn-sm" type="button" data-action="export-json">Respaldar JSON</button>
-                <button class="btn btn-sm" type="button" data-action="export-csv">Exportar CSV</button>
-                <button class="btn btn-sm" type="button" data-action="seed-sample">Cargar ejemplo</button>
-                <button class="btn btn-sm btn-danger btn-hold" id="hold-reset-btn" type="button">
-                  <span>Mantener para vaciar datos</span>
-                  <span class="btn-hold-fill" aria-hidden="true">Vaciando…</span>
-                </button>
-              </div>
-            </form>
+            <div class="settings-actions">
+              <button class="btn btn-sm" type="button" data-action="sync-now">Sincronizar ahora</button>
+              <button class="btn btn-sm" type="button" data-action="export-json">Respaldar JSON</button>
+              <button class="btn btn-sm" type="button" data-action="export-csv">Exportar CSV</button>
+              <button class="btn btn-sm" type="button" data-action="seed-sample">Cargar ejemplo</button>
+              <button class="btn btn-sm btn-danger btn-hold" id="hold-reset-btn" type="button">
+                <span>Mantener para vaciar datos</span>
+                <span class="btn-hold-fill" aria-hidden="true">Vaciando…</span>
+              </button>
+            </div>
           </div>
         </section>
       </div>
@@ -1694,31 +1678,6 @@
       return;
     }
 
-    if (target.id === 'auth-server-toggle') {
-      const box = $('#auth-server-form');
-      if (box) {
-        box.hidden = !box.hidden;
-        if (!box.hidden) {
-          $('#auth-api-url').value = API.getServerUrl();
-          $('#auth-api-url').focus();
-        }
-      }
-      return;
-    }
-
-    if (target.id === 'auth-server-clear') {
-      try {
-        await API.setServerUrl('');
-        $('#auth-api-url').value = '';
-        V.setFieldError($('#auth-api-url'), $('#err-auth-api-url'), '');
-        updateAuthConnectionBadge();
-        toast('Configurado para operar localmente en este dispositivo.');
-      } catch (err) {
-        Err.handle('clearServer', err);
-      }
-      return;
-    }
-
     if (target.id === 'logout-btn' || target.dataset.action === 'logout') {
       try {
         await API.logout();
@@ -1884,7 +1843,6 @@
       try {
         const res = await API.syncPending();
         if (res.offline) return toast('Sin conexión. Se sincronizará al volver internet.');
-        if (res.localOnly) return toast('Operando en modo local sin servidor remoto configurado.');
         if (res.error) return toast(res.error, { isError: true });
         app.subs = await Store.getAllSubscriptions();
         app.pays = await Store.getAllPayments();
@@ -2049,33 +2007,7 @@
     }
   });
 
-  // 3. Configurar servidor remoto desde pantalla de Login
-  $('#auth-server-form').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const input = $('#auth-api-url');
-    const res = V.validateServerUrl(input.value);
-    if (!res.ok) {
-      V.setFieldError(input, $('#err-auth-api-url'), res.error);
-      input.focus();
-      return;
-    }
-    V.setFieldError(input, $('#err-auth-api-url'), '');
-    try {
-      const mode = await API.setServerUrl(res.value);
-      updateAuthConnectionBadge();
-      if (!res.value) {
-        toast('Modo local en dispositivo activado.');
-      } else if (mode === 'api') {
-        toast('Conexión con el servidor verificada correctamente.');
-      } else {
-        toast('URL guardada, pero el servidor no respondió ahora. Se usará modo local mientras tanto.', { isError: true });
-      }
-    } catch (err) {
-      Err.handle('authServerSave', err);
-    }
-  });
-
-  // 4. Alta / Edición de suscripción (validación por cada campo)
+  // 3. Alta / Edición de suscripción (validación por cada campo)
   $('#sub-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const form = e.target;
@@ -2268,31 +2200,6 @@
       }
       return;
     }
-
-    if (form.id === 'server-settings-form') {
-      e.preventDefault();
-      const input = $('#s-api-url');
-      const res = V.validateServerUrl(input.value);
-      if (!res.ok) {
-        V.setFieldError(input, $('#err-s-api-url'), res.error);
-        input.focus();
-        return;
-      }
-      V.setFieldError(input, $('#err-s-api-url'), '');
-      try {
-        const mode = await API.setServerUrl(res.value);
-        render();
-        if (!res.value) {
-          toast('Modo local en dispositivo activado.');
-        } else if (mode === 'api') {
-          toast('Servidor remoto conectado correctamente.');
-        } else {
-          toast('URL guardada, pero el servidor no respondió en este momento.', { isError: true });
-        }
-      } catch (err) {
-        Err.handle('saveServerSettings', err);
-      }
-    }
   });
 
   // Cerrar modal al hacer clic en el fondo
@@ -2312,7 +2219,7 @@
   // Recuperación de conectividad (sin Service Worker)
   window.addEventListener('online', async () => {
     if (!app.user) {
-      await API.detectBackend();
+      await API.checkHealth();
       updateAuthConnectionBadge();
       return;
     }

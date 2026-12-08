@@ -366,19 +366,6 @@
       await this.setActiveUser(null);
     },
 
-    async getSavedServerUrl() {
-      return authTx(['session'], 'readonly', async (t) => {
-        const row = await reqToPromise(t.objectStore('session').get('server_url'));
-        return row ? String(row.value || '') : '';
-      });
-    },
-
-    async setSavedServerUrl(url) {
-      await authTx(['session'], 'readwrite', (t) =>
-        reqToPromise(t.objectStore('session').put({ key: 'server_url', value: String(url || '') }))
-      );
-    },
-
     /* ---------- Datos aislados por usuario ---------- */
     async getAllSubscriptions() {
       return userTx(['subscriptions'], 'readonly', async (t) => {

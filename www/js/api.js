@@ -1,8 +1,8 @@
 /* ==========================================================================
-   Recurrente · Capa de Autenticación, API REST y Sincronización Offline
-   Modo dual:
-     1) Backend Node.js + SQLite (/api/*) con sesiones por Bearer Token
-     2) Modo local offline multiusuario 100% funcional en IndexedDB (ideal APK)
+   Recurrente · Capa de Autenticación, API REST y Caché Offline
+   Conecta directamente con el backend oficial configurado en config.js
+   (PostgreSQL persistente) y mantiene caché + cola offline por usuario
+   en IndexedDB cuando se pierde temporalmente la señal.
    ========================================================================== */
 (() => {
   const Store = window.RecurrenteStorage;
@@ -15,20 +15,22 @@
     EUR: { MXN: 21.7, USD: 1.09, EUR: 1 }
   };
 
-  let apiBase = (cfg.API_BASE || '').replace(/\/+$/, '');
+  // URL oficial fija desde config.js (si la app se abre en el mismo dominio, también funciona)
+  const API_BASE = String(cfg.API_BASE || '').trim().replace(/\/+$/, '');
   let authToken = null;
   let currentUser = null;
   let onUnauthorized = null;
 
   const listeners = new Set();
   const state = {
-    mode: 'checking', // 'api' | 'local'
+    mode: 'api',          // siempre opera contra el servidor oficial (con caché offline si cae red)
     online: navigator.onLine,
+    serverReady: false,
     syncing: false,
     pendingCount: 0,
     lastSync: null,
     serverVersion: null,
-    apiBase: apiBase
+    serverDb: 'postgresql'
   };
 
   function makeErr(message, opts = {}) {
@@ -38,15 +40,8 @@
     return e;
   }
 
-  function isNativeCapacitor() {
-    if (window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function') {
-      return window.Capacitor.isNativePlatform();
-    }
-    return window.location.protocol === 'capacitor:' || window.location.protocol === 'file:';
-  }
-
   function emit() {
-    const snap = { ...state, apiBase };
+    const snap = { ...state };
     listeners.forEach((fn) => {
       try { fn(snap); } catch (e) { console.error(e); }
     });
@@ -73,37 +68,9 @@
     return d.toISOString().slice(0, 10);
   }
 
-  async function initConfig() {
-    try {
-      const saved = await Store.getSavedServerUrl();
-      if (saved !== '') {
-        apiBase = saved.replace(/\/+$/, '');
-      } else {
-        apiBase = (cfg.API_BASE || '').replace(/\/+$/, '');
-      }
-      state.apiBase = apiBase;
-    } catch {
-      apiBase = (cfg.API_BASE || '').replace(/\/+$/, '');
-      state.apiBase = apiBase;
-    }
-  }
-
-  async function setServerUrl(url) {
-    const clean = String(url || '').trim().replace(/\/+$/, '');
-    await Store.setSavedServerUrl(clean);
-    apiBase = clean;
-    state.apiBase = apiBase;
-    await detectBackend();
-    return state.mode;
-  }
-
-  function getServerUrl() {
-    return apiBase;
-  }
-
   async function apiFetch(endpoint, options = {}) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), options.timeout || 15000);
+    const timeout = setTimeout(() => controller.abort(), options.timeout || 25000);
     const headers = {
       'Content-Type': 'application/json',
       ...(options.headers || {})
@@ -113,7 +80,7 @@
     }
 
     try {
-      const res = await fetch(`${apiBase}${endpoint}`, {
+      const res = await fetch(`${API_BASE}${endpoint}`, {
         ...options,
         signal: controller.signal,
         headers
@@ -141,44 +108,39 @@
           field: payload?.field || null
         });
       }
+      state.serverReady = true;
       return payload || {};
     } catch (err) {
       clearTimeout(timeout);
       if (err instanceof Error && err.name === 'AbortError') {
-        throw makeErr('Tiempo de espera agotado al conectar con el servidor.', { code: 'TIMEOUT' });
+        throw makeErr('El servidor está tardando en responder (puede estar despertando). Intenta de nuevo en unos segundos.', { code: 'TIMEOUT' });
       }
       throw err;
     }
   }
 
-  async function detectBackend() {
+  // Sonda ligera para despertar Render en segundo plano y actualizar el indicador visual
+  async function checkHealth() {
     state.online = navigator.onLine;
-    // En APK sin URL remota configurada, operar directamente en modo local sin esperar fallo de red
-    if (!apiBase && isNativeCapacitor()) {
-      state.mode = 'local';
-      emit();
-      return 'local';
-    }
     if (!navigator.onLine) {
-      state.mode = 'local';
+      state.serverReady = false;
       emit();
-      return 'local';
+      return false;
     }
     try {
-      const health = await apiFetch('/api/health', { timeout: 6000, skipAuth: true });
+      const health = await apiFetch('/api/health', { timeout: 45000, skipAuth: true });
       if (health && health.status === 'ok') {
-        state.mode = 'api';
+        state.serverReady = true;
         state.serverVersion = health.version || '3.1.0';
-        state.serverDb = health.database || 'cloud';
+        state.serverDb = health.database || 'postgresql';
         emit();
-        return 'api';
+        return true;
       }
     } catch {
-      // Sin servidor REST disponible: operar en modo local offline
+      state.serverReady = false;
+      emit();
     }
-    state.mode = 'local';
-    emit();
-    return 'local';
+    return false;
   }
 
   async function refreshPendingCount() {
@@ -193,13 +155,13 @@
     return q.length;
   }
 
-  /* ==================== Autenticación multiusuario ==================== */
+  /* ==================== Autenticación (siempre contra el servidor oficial) ==================== */
   async function restoreSession() {
-    await initConfig();
-    await detectBackend();
+    // Disparar despertar del servidor sin bloquear la pantalla inicial
+    checkHealth().catch(() => {});
 
     const saved = await Store.getSession();
-    if (!saved || !saved.user || !saved.user.id) {
+    if (!saved || !saved.user || !saved.user.id || !saved.token) {
       currentUser = null;
       authToken = null;
       await Store.setActiveUser(null);
@@ -207,13 +169,12 @@
     }
 
     currentUser = saved.user;
-    authToken = saved.token || null;
+    authToken = saved.token;
     await Store.setActiveUser(saved.user.id);
 
-    // Si hay backend activo y token remoto, verificar que la sesión siga vigente
-    if (state.mode === 'api' && authToken && saved.mode === 'api') {
+    if (navigator.onLine) {
       try {
-        const res = await apiFetch('/api/auth/me', { timeout: 3500 });
+        const res = await apiFetch('/api/auth/me', { timeout: 20000 });
         if (res.user) {
           currentUser = res.user;
           await Store.saveSession({ ...saved, user: res.user });
@@ -225,7 +186,7 @@
           authToken = null;
           return null;
         }
-        // Si falló por red temporal, conservar sesión offline
+        // Si falló por red temporal o cold start, conservar sesión en caché local
       }
     }
 
@@ -233,66 +194,49 @@
   }
 
   async function register({ name, email, password, confirm_password }) {
-    await detectBackend();
-
-    if (state.mode === 'api' && navigator.onLine) {
-      const res = await apiFetch('/api/auth/register', {
-        method: 'POST',
-        skipAuth: true,
-        body: JSON.stringify({ name, email, password, confirm_password })
-      });
-      currentUser = res.user;
-      authToken = res.token;
-      await Store.upsertCachedRemoteUser({ id: res.user.id, name: res.user.name, email: res.user.email, password });
-      await Store.saveSession({ user: res.user, token: res.token, mode: 'api', saved_at: new Date().toISOString() });
-      await Store.setActiveUser(res.user.id);
-      return { user: res.user, mode: 'api' };
+    if (!navigator.onLine) {
+      throw makeErr('Necesitas conexión a internet para crear tu cuenta.', { code: 'OFFLINE' });
     }
-
-    // Modo local offline: crear cuenta aislada en IndexedDB
-    const localUser = await Store.registerLocalUser({ name, email, password });
-    currentUser = localUser;
-    authToken = null;
-    await Store.saveSession({ user: localUser, token: null, mode: 'local', saved_at: new Date().toISOString() });
-    await Store.setActiveUser(localUser.id);
-    return { user: localUser, mode: 'local' };
+    const res = await apiFetch('/api/auth/register', {
+      method: 'POST',
+      skipAuth: true,
+      timeout: 55000,
+      body: JSON.stringify({ name, email, password, confirm_password })
+    });
+    currentUser = res.user;
+    authToken = res.token;
+    await Store.upsertCachedRemoteUser({ id: res.user.id, name: res.user.name, email: res.user.email, password });
+    await Store.saveSession({ user: res.user, token: res.token, saved_at: new Date().toISOString() });
+    await Store.setActiveUser(res.user.id);
+    emit();
+    return { user: res.user };
   }
 
   async function login({ email, password }) {
-    await detectBackend();
-
-    if (state.mode === 'api' && navigator.onLine) {
-      const res = await apiFetch('/api/auth/login', {
-        method: 'POST',
-        skipAuth: true,
-        body: JSON.stringify({ email, password })
-      });
-      currentUser = res.user;
-      authToken = res.token;
-      await Store.upsertCachedRemoteUser({ id: res.user.id, name: res.user.name, email: res.user.email, password });
-      await Store.saveSession({ user: res.user, token: res.token, mode: 'api', saved_at: new Date().toISOString() });
-      await Store.setActiveUser(res.user.id);
-      return { user: res.user, mode: 'api' };
+    if (!navigator.onLine) {
+      throw makeErr('Necesitas conexión a internet para iniciar sesión.', { code: 'OFFLINE' });
     }
-
-    // Modo local offline
-    const user = await Store.authenticateLocalUser(email, password);
-    if (!user) {
-      throw makeErr('Correo o contraseña incorrectos.', { code: 'INVALID_CREDENTIALS', status: 401 });
-    }
-    currentUser = user;
-    authToken = null;
-    await Store.saveSession({ user, token: null, mode: 'local', saved_at: new Date().toISOString() });
-    await Store.setActiveUser(user.id);
-    return { user, mode: 'local' };
+    const res = await apiFetch('/api/auth/login', {
+      method: 'POST',
+      skipAuth: true,
+      timeout: 55000,
+      body: JSON.stringify({ email, password })
+    });
+    currentUser = res.user;
+    authToken = res.token;
+    await Store.upsertCachedRemoteUser({ id: res.user.id, name: res.user.name, email: res.user.email, password });
+    await Store.saveSession({ user: res.user, token: res.token, saved_at: new Date().toISOString() });
+    await Store.setActiveUser(res.user.id);
+    emit();
+    return { user: res.user };
   }
 
   async function logout() {
-    if (state.mode === 'api' && authToken && navigator.onLine) {
+    if (authToken && navigator.onLine) {
       try {
-        await apiFetch('/api/auth/logout', { method: 'POST', timeout: 3000 });
+        await apiFetch('/api/auth/logout', { method: 'POST', timeout: 5000 });
       } catch {
-        // Ignorar fallo de red al cerrar sesión local
+        // Ignorar fallo de red al cerrar sesión
       }
     }
     authToken = null;
@@ -304,34 +248,26 @@
   }
 
   async function updateProfile({ name, current_password, new_password, confirm_new_password }) {
-    if (!currentUser) throw makeErr('No hay sesión activa.', { code: 'NO_SESSION', status: 401 });
-
-    if (state.mode === 'api' && authToken && navigator.onLine) {
-      const res = await apiFetch('/api/auth/profile', {
-        method: 'PUT',
-        body: JSON.stringify({ name, current_password, new_password, confirm_new_password })
-      });
-      currentUser = res.user;
-      await Store.upsertCachedRemoteUser({
-        id: res.user.id,
-        name: res.user.name,
-        email: res.user.email,
-        password: new_password || undefined
-      });
-      const sess = await Store.getSession();
-      if (sess) await Store.saveSession({ ...sess, user: res.user });
-      return res.user;
+    if (!currentUser || !authToken) throw makeErr('No hay sesión activa.', { code: 'NO_SESSION', status: 401 });
+    if (!navigator.onLine) {
+      throw makeErr('Necesitas conexión a internet para actualizar tu perfil o contraseña.', { code: 'OFFLINE' });
     }
 
-    const updated = await Store.updateLocalUserProfile(currentUser.id, {
-      name,
-      currentPassword: current_password,
-      newPassword: new_password
+    const res = await apiFetch('/api/auth/profile', {
+      method: 'PUT',
+      timeout: 30000,
+      body: JSON.stringify({ name, current_password, new_password, confirm_new_password })
     });
-    currentUser = updated;
+    currentUser = res.user;
+    await Store.upsertCachedRemoteUser({
+      id: res.user.id,
+      name: res.user.name,
+      email: res.user.email,
+      password: new_password || undefined
+    });
     const sess = await Store.getSession();
-    if (sess) await Store.saveSession({ ...sess, user: updated });
-    return updated;
+    if (sess) await Store.saveSession({ ...sess, user: res.user });
+    return res.user;
   }
 
   function getUser() {
@@ -339,8 +275,8 @@
   }
 
   /* ==================== Datos del usuario activo ==================== */
-  function canUseRemoteApi() {
-    return navigator.onLine && state.mode === 'api' && !!authToken;
+  function canReachServer() {
+    return navigator.onLine && !!authToken;
   }
 
   async function loadAll() {
@@ -348,18 +284,17 @@
     state.online = navigator.onLine;
     state.lastSync = await Store.getMeta('lastSync');
     await refreshPendingCount();
-    await detectBackend();
 
-    if (canUseRemoteApi() && state.pendingCount > 0) {
+    if (canReachServer() && state.pendingCount > 0) {
       await syncPending();
     }
 
-    if (canUseRemoteApi()) {
+    if (canReachServer()) {
       try {
         const [subsRes, paysRes, setRes] = await Promise.all([
-          apiFetch('/api/subscriptions'),
-          apiFetch('/api/payments'),
-          apiFetch('/api/settings')
+          apiFetch('/api/subscriptions', { timeout: 30000 }),
+          apiFetch('/api/payments', { timeout: 30000 }),
+          apiFetch('/api/settings', { timeout: 30000 })
         ]);
         const snapshot = {
           subscriptions: subsRes.data || [],
@@ -374,7 +309,7 @@
         return snapshot;
       } catch (err) {
         if (err.status === 401) throw err;
-        // Fallback silencioso a datos locales de este usuario si se perdió la red
+        // Fallback temporal a caché local si se perdió la conexión durante la carga
       }
     }
 
@@ -402,11 +337,9 @@
       updated_at: new Date().toISOString()
     };
 
-    // 1. Guardar inmediatamente en IndexedDB del usuario
     await Store.putSubscription(sub);
 
-    // 2. Sincronizar con backend o encolar si aplica
-    if (canUseRemoteApi()) {
+    if (canReachServer()) {
       try {
         const res = await apiFetch(isEdit ? `/api/subscriptions/${encodeURIComponent(sub.id)}` : '/api/subscriptions', {
           method: isEdit ? 'PUT' : 'POST',
@@ -418,22 +351,19 @@
         emit();
         return { data: res.data || sub, queued: false };
       } catch (err) {
-        if (err.status === 400 || err.status === 401) throw err;
+        if (err.status === 400 || err.status === 401 || err.status === 403) throw err;
       }
     }
 
-    if (authToken && (!navigator.onLine || state.mode === 'api')) {
-      await Store.enqueue({ type: 'UPSERT_SUB', payload: sub });
-      await refreshPendingCount();
-      return { data: sub, queued: true };
-    }
-    return { data: sub, queued: false };
+    await Store.enqueue({ type: 'UPSERT_SUB', payload: sub });
+    await refreshPendingCount();
+    return { data: sub, queued: true };
   }
 
   async function deleteSubscription(id) {
     await Store.deleteSubscription(id);
 
-    if (canUseRemoteApi()) {
+    if (canReachServer()) {
       try {
         await apiFetch(`/api/subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' });
         state.lastSync = new Date().toISOString();
@@ -445,12 +375,9 @@
       }
     }
 
-    if (authToken && (!navigator.onLine || state.mode === 'api')) {
-      await Store.enqueue({ type: 'DELETE_SUB', payload: { id } });
-      await refreshPendingCount();
-      return { queued: true };
-    }
-    return { queued: false };
+    await Store.enqueue({ type: 'DELETE_SUB', payload: { id } });
+    await refreshPendingCount();
+    return { queued: true };
   }
 
   async function paySubscription(sub) {
@@ -472,7 +399,7 @@
     await Store.putPayment(payment);
     await Store.putSubscription(updatedSub);
 
-    if (canUseRemoteApi()) {
+    if (canReachServer()) {
       try {
         await apiFetch(`/api/subscriptions/${encodeURIComponent(sub.id)}/pay`, {
           method: 'POST',
@@ -487,20 +414,17 @@
       }
     }
 
-    if (authToken && (!navigator.onLine || state.mode === 'api')) {
-      await Store.enqueue({
-        type: 'PAY_SUB',
-        payload: { subscription_id: sub.id, paid_at: paidAt, payment_id: paymentId }
-      });
-      await refreshPendingCount();
-      return { payment, subscription: updatedSub, queued: true };
-    }
-    return { payment, subscription: updatedSub, queued: false };
+    await Store.enqueue({
+      type: 'PAY_SUB',
+      payload: { subscription_id: sub.id, paid_at: paidAt, payment_id: paymentId }
+    });
+    await refreshPendingCount();
+    return { payment, subscription: updatedSub, queued: true };
   }
 
   async function deletePayment(id) {
     await Store.deletePayment(id);
-    if (canUseRemoteApi()) {
+    if (canReachServer()) {
       try {
         await apiFetch(`/api/payments/${encodeURIComponent(id)}`, { method: 'DELETE' });
         return { queued: false };
@@ -508,17 +432,14 @@
         if (err.status === 401) throw err;
       }
     }
-    if (authToken && (!navigator.onLine || state.mode === 'api')) {
-      await Store.enqueue({ type: 'DELETE_PAY', payload: { id } });
-      await refreshPendingCount();
-      return { queued: true };
-    }
-    return { queued: false };
+    await Store.enqueue({ type: 'DELETE_PAY', payload: { id } });
+    await refreshPendingCount();
+    return { queued: true };
   }
 
   async function saveSettings(patch) {
     const saved = await Store.saveSettings(patch);
-    if (canUseRemoteApi()) {
+    if (canReachServer()) {
       try {
         await apiFetch('/api/settings', { method: 'PUT', body: JSON.stringify(saved) });
         state.lastSync = new Date().toISOString();
@@ -529,12 +450,9 @@
         if (err.status === 400 || err.status === 401) throw err;
       }
     }
-    if (authToken && (!navigator.onLine || state.mode === 'api')) {
-      await Store.enqueue({ type: 'UPDATE_SETTINGS', payload: saved });
-      await refreshPendingCount();
-      return { data: saved, queued: true };
-    }
-    return { data: saved, queued: false };
+    await Store.enqueue({ type: 'UPDATE_SETTINGS', payload: saved });
+    await refreshPendingCount();
+    return { data: saved, queued: true };
   }
 
   async function syncPending() {
@@ -545,15 +463,11 @@
       return { synced: 0, offline: true };
     }
 
-    await detectBackend();
     const queue = await Store.getQueue();
     if (queue.length === 0) {
       state.pendingCount = 0;
       emit();
       return { synced: 0 };
-    }
-    if (!canUseRemoteApi()) {
-      return { synced: 0, localOnly: true };
     }
 
     state.syncing = true;
@@ -563,7 +477,7 @@
       const res = await apiFetch('/api/sync', {
         method: 'POST',
         body: JSON.stringify({ operations: queue }),
-        timeout: 8000
+        timeout: 30000
       });
       const okIds = (res.results || []).filter((r) => r.ok).map((r) => r.queueId);
       if (okIds.length) await Store.removeQueueIds(okIds);
@@ -593,15 +507,13 @@
     }
 
     if (navigator.onLine) {
-      if (state.mode === 'api') {
-        try {
-          const data = await apiFetch(`/api/rates?base=${encodeURIComponent(base)}`, { timeout: 5000, skipAuth: true });
-          if (data && data.rates) {
-            if (Store.getActiveUserId()) await Store.saveRates(data);
-            return data;
-          }
-        } catch {}
-      }
+      try {
+        const data = await apiFetch(`/api/rates?base=${encodeURIComponent(base)}`, { timeout: 15000, skipAuth: true });
+        if (data && data.rates) {
+          if (Store.getActiveUserId()) await Store.saveRates(data);
+          return data;
+        }
+      } catch {}
 
       const directProviders = [
         {
@@ -622,7 +534,7 @@
       for (const p of directProviders) {
         try {
           const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 4500);
+          const timer = setTimeout(() => controller.abort(), 5000);
           const r = await fetch(p.url, { signal: controller.signal });
           clearTimeout(timer);
           if (!r.ok) continue;
@@ -648,23 +560,21 @@
   }
 
   async function seedSample() {
-    if (canUseRemoteApi()) {
-      const res = await apiFetch('/api/seed', { method: 'POST' });
-      await Store.replaceSnapshot(res);
-      return res;
+    if (!navigator.onLine) {
+      throw makeErr('Necesitas conexión a internet para cargar datos de ejemplo.', { code: 'OFFLINE' });
     }
-    const local = await Store.seedLocalSample();
-    return { ...local, settings: await Store.getSettings() };
+    const res = await apiFetch('/api/seed', { method: 'POST', timeout: 30000 });
+    await Store.replaceSnapshot(res);
+    return res;
   }
 
   async function resetAll() {
-    if (canUseRemoteApi()) {
-      const res = await apiFetch('/api/reset', { method: 'POST' });
-      await Store.replaceSnapshot(res);
-      return res;
+    if (!navigator.onLine) {
+      throw makeErr('Necesitas conexión a internet para vaciar los datos de tu cuenta.', { code: 'OFFLINE' });
     }
-    await Store.clearAllData();
-    return { subscriptions: [], payments: [], settings: await Store.getSettings() };
+    const res = await apiFetch('/api/reset', { method: 'POST', timeout: 30000 });
+    await Store.replaceSnapshot(res);
+    return res;
   }
 
   window.addEventListener('online', () => {
@@ -673,18 +583,17 @@
   });
   window.addEventListener('offline', () => {
     state.online = false;
+    state.serverReady = false;
     emit();
   });
 
   window.RecurrenteAPI = {
     todayISO,
     addCycle,
-    getState: () => ({ ...state, apiBase }),
-    subscribe: (fn) => { listeners.add(fn); fn({ ...state, apiBase }); return () => listeners.delete(fn); },
+    getState: () => ({ ...state }),
+    subscribe: (fn) => { listeners.add(fn); fn({ ...state }); return () => listeners.delete(fn); },
     setUnauthorizedHandler: (fn) => { onUnauthorized = typeof fn === 'function' ? fn : null; },
-    detectBackend,
-    setServerUrl,
-    getServerUrl,
+    checkHealth,
     restoreSession,
     register,
     login,
