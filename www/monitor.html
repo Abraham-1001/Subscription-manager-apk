@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="es-MX">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Recurrente · Panel de Monitoreo DevOps</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #f2f4f7; --surface: #ffffff; --border: #dfe4ec; --text: #0a0a0a;
+      --muted: #565c66; --accent: #1d5fbf; --ok: #247b50; --ok-bg: #dcfae5;
+      --warn: #92400e; --warn-bg: #fffbeb; --err: #831c1e; --err-bg: #ffedea;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Geist", system-ui, sans-serif; background: var(--bg); color: var(--text); font-size: 14px; }
+    .wrap { max-width: 1220px; margin: 0 auto; padding: 24px 18px 40px; }
+    .head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+    .title h1 { margin: 0; font-size: 22px; letter-spacing: -0.02em; }
+    .title p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+    .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--ok-bg); color: var(--ok); }
+    .badge.warn { background: var(--warn-bg); color: var(--warn); }
+    .badge.err { background: var(--err-bg); color: var(--err); }
+    .btn { height: 34px; padding: 0 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; }
+    .btn-primary { background: #141414; color: #fff; border-color: #141414; }
+    .grid-5 { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 16px; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+    .kpi-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    .kpi-val { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .card h2 { margin: 0 0 12px; font-size: 15px; display: flex; justify-content: space-between; align-items: center; }
+    .meta { font-size: 12px; font-weight: 400; color: var(--muted); }
+    .alarm-box { padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 13px; border: 1px solid #b6e6c6; background: var(--ok-bg); color: #0b4426; }
+    .alarm-box.has-alert { border-color: #f0b6b8; background: var(--err-bg); color: var(--err); }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+    th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid #edf0f4; }
+    th { color: var(--muted); font-weight: 500; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.03em; }
+    .code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+    .log-box { max-height: 260px; overflow-y: auto; background: #0f141c; color: #dbe4f0; border-radius: 6px; padding: 10px 12px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; line-height: 1.5; }
+    .log-INFO { color: #93c5fd; }
+    .log-WARN { color: #fcd34d; }
+    .log-ERROR { color: #fca5a5; }
+    .spark { width: 100%; height: 110px; display: block; }
+    .bar-row { display: grid; grid-template-columns: 1fr 70px; gap: 8px; align-items: center; margin-bottom: 8px; font-size: 12.5px; }
+    .bar-track { height: 7px; border-radius: 99px; background: #edf0f4; overflow: hidden; margin-top: 3px; }
+    .bar-fill { height: 100%; background: var(--accent); border-radius: 99px; }
+    @media (max-width: 980px) { .grid-5 { grid-template-columns: repeat(2, 1fr); } .grid-2 { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="head">
+      <div class="title">
+        <h1>Panel de Monitoreo y Observabilidad · Recurrente</h1>
+        <p id="subline">Conectando con /api/metrics…</p>
+      </div>
+      <div class="actions">
+        <span class="badge" id="env-badge">AMBIENTE</span>
+        <span class="badge" id="db-badge">DB</span>
+        <button class="btn" id="btn-traffic" type="button">Generar tráfico de prueba</button>
+        <button class="btn btn-primary" id="btn-refresh" type="button">Actualizar ahora</button>
+      </div>
+    </div>
+
+    <div class="alarm-box" id="alarm-banner">
+      Sin alarmas activas — Todas las métricas dentro de los umbrales SLA/SLO definidos.
+    </div>
+
+    <div class="grid-5">
+      <div class="card">
+        <div class="kpi-label">Uso de CPU</div>
+        <div class="kpi-val" id="k-cpu">0%</div>
+        <div class="kpi-sub" id="k-cpu-sub">Núcleos: —</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Memoria RSS</div>
+        <div class="kpi-val" id="k-mem">0 MB</div>
+        <div class="kpi-sub" id="k-mem-sub">Heap: —</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Tiempo de respuesta (p95)</div>
+        <div class="kpi-val" id="k-lat">0 ms</div>
+        <div class="kpi-sub" id="k-lat-sub">Prom: — · p99: —</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Disponibilidad (SLI)</div>
+        <div class="kpi-val" id="k-avail">100%</div>
+        <div class="kpi-sub" id="k-avail-sub">Uptime: —</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Tráfico HTTP</div>
+        <div class="kpi-val" id="k-traf">0</div>
+        <div class="kpi-sub" id="k-traf-sub">Último min: 0 req</div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>Latencia de las últimas 30 peticiones <span class="meta" id="lat-meta">ms</span></h2>
+        <svg class="spark" id="lat-chart" viewBox="0 0 500 110" preserveAspectRatio="none"></svg>
+      </div>
+      <div class="card">
+        <h2>Tráfico por Endpoint <span class="meta" id="status-meta">2xx / 4xx / 5xx</span></h2>
+        <div id="endpoints-list"></div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>Trazas recientes (Distributed Traces) <span class="meta">Header X-Trace-Id</span></h2>
+        <div style="max-height:260px;overflow-y:auto;">
+          <table>
+            <thead><tr><th>Trace ID</th><th>Método / Ruta</th><th>HTTP</th><th>Duración</th></tr></thead>
+            <tbody id="traces-body"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Logs centralizados en vivo <span class="meta">Últimos 40 eventos</span></h2>
+        <div class="log-box" id="logs-box"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+
+    function fmtUptime(sec) {
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      const s = sec % 60;
+      return `${h}h ${m}m ${s}s`;
+    }
+
+    function drawSpark(values) {
+      const svg = $('lat-chart');
+      if (!values || !values.length) {
+        svg.innerHTML = '<text x="12" y="60" fill="#565c66" font-size="13">Sin muestras todavía. Pulsa "Generar tráfico de prueba".</text>';
+        return;
+      }
+      const max = Math.max(10, ...values);
+      const step = values.length > 1 ? 480 / (values.length - 1) : 0;
+      const pts = values.map((v, i) => `${10 + i * step},${100 - (v / max) * 86}`).join(' ');
+      svg.innerHTML = `
+        <line x1="10" y1="14" x2="490" y2="14" stroke="#edf0f4" stroke-dasharray="4 4"/>
+        <line x1="10" y1="57" x2="490" y2="57" stroke="#edf0f4" stroke-dasharray="4 4"/>
+        <line x1="10" y1="100" x2="490" y2="100" stroke="#dfe4ec"/>
+        <polyline fill="none" stroke="#1d5fbf" stroke-width="2.4" stroke-linejoin="round" points="${pts}"/>
+        <text x="12" y="12" fill="#565c66" font-size="11">Máx ${max.toFixed(1)} ms</text>
+      `;
+    }
+
+    async function refresh() {
+      try {
+        const res = await fetch('/api/metrics', { cache: 'no-store' });
+        const d = await res.json();
+
+        $('subline').textContent = `Servicio ${d.service} · Actualizado ${new Date(d.timestamp).toLocaleTimeString('es-MX')} (refresco automático cada 3 s)`;
+        $('env-badge').textContent = `Ambiente: ${String(d.environment || 'production').toUpperCase()}`;
+        $('db-badge').textContent = `BD: ${String(d.database || 'postgresql').toUpperCase()}`;
+
+        $('k-cpu').textContent = `${d.cpu.percent}%`;
+        $('k-cpu-sub').textContent = `Núcleos: ${d.cpu.cores} · Load 1m: ${d.cpu.loadAvg1m}`;
+
+        $('k-mem').textContent = `${d.memory.rssMb} MB`;
+        $('k-mem-sub').textContent = `Heap: ${d.memory.heapUsedMb}/${d.memory.heapTotalMb} MB · Sist: ${d.memory.systemUsedPct}%`;
+
+        $('k-lat').textContent = `${d.latency.p95Ms} ms`;
+        $('k-lat-sub').textContent = `Prom: ${d.latency.avgMs} ms · p99: ${d.latency.p99Ms} ms`;
+
+        $('k-avail').textContent = `${d.availability.uptimePct}%`;
+        $('k-avail-sub').textContent = `Uptime: ${fmtUptime(d.uptimeSeconds)} · Err 5xx: ${d.availability.serverErrors5xx}`;
+
+        $('k-traf').textContent = String(d.traffic.totalRequests);
+        $('k-traf-sub').textContent = `Último min: ${d.traffic.requestsLastMinute} req · 4xx: ${d.traffic.statusBuckets['4xx']}`;
+
+        const alarmEl = $('alarm-banner');
+        if (d.activeAlarms && d.activeAlarms.length) {
+          alarmEl.className = 'alarm-box has-alert';
+          alarmEl.innerHTML = `<strong>Alarmas activas (${d.activeAlarms.length}):</strong> ` +
+            d.activeAlarms.map((a) => esc(a.message)).join(' | ');
+        } else {
+          alarmEl.className = 'alarm-box';
+          alarmEl.textContent = `Sin alarmas activas · Umbrales: CPU < ${d.thresholds.cpuPct}%, Memoria < ${d.thresholds.memoryRssMb} MB, Latencia p95 < ${d.thresholds.p95LatencyMs} ms, Errores 5xx < ${d.thresholds.errorRate5xxPct}%.`;
+        }
+
+        drawSpark(d.latency.recentSeries);
+        $('lat-meta').textContent = `${d.latency.sampleSize} muestras`;
+        $('status-meta').textContent = `2xx: ${d.traffic.statusBuckets['2xx']} · 4xx: ${d.traffic.statusBuckets['4xx']} · 5xx: ${d.traffic.statusBuckets['5xx']}`;
+
+        const eps = d.traffic.endpoints || [];
+        const maxCnt = Math.max(1, ...eps.map((e) => e.count));
+        $('endpoints-list').innerHTML = eps.length ? eps.map((e) => `
+          <div class="bar-row">
+            <div>
+              <div class="code">${esc(e.endpoint)}</div>
+              <div class="bar-track"><div class="bar-fill" style="width:${Math.round((e.count / maxCnt) * 100)}%"></div></div>
+            </div>
+            <div style="text-align:right"><strong>${e.count}</strong><br><span class="meta">${e.avgMs} ms</span></div>
+          </div>
+        `).join('') : '<p class="meta">Aún no se registran peticiones.</p>';
+
+        $('traces-body').innerHTML = (d.traces || []).map((t) => `
+          <tr>
+            <td class="code">${esc(t.traceId)}</td>
+            <td class="code">${esc(t.method)} ${esc(t.path)}</td>
+            <td><span class="badge ${t.status >= 500 ? 'err' : t.status >= 400 ? 'warn' : ''}">${t.status}</span></td>
+            <td>${t.durationMs} ms</td>
+          </tr>
+        `).join('') || '<tr><td colspan="4" class="meta">Sin trazas recientes.</td></tr>';
+
+        $('logs-box').innerHTML = (d.logs || []).map((l) =>
+          `<div class="log-${esc(l.level)}">[${esc(l.timestamp.slice(11, 19))}] [${esc(l.level)}] ${l.traceId ? `[${esc(l.traceId)}] ` : ''}${esc(l.message)}</div>`
+        ).join('');
+      } catch (err) {
+        $('subline').textContent = `Error consultando /api/metrics: ${err.message}`;
+      }
+    }
+
+    $('btn-refresh').addEventListener('click', refresh);
+    $('btn-traffic').addEventListener('click', async () => {
+      const btn = $('btn-traffic');
+      btn.disabled = true;
+      btn.textContent = 'Enviando 10 peticiones…';
+      try {
+        await Promise.all([
+          fetch('/api/health'), fetch('/api/health'), fetch('/api/rates?base=MXN'),
+          fetch('/api/rates?base=USD'), fetch('/api/health'), fetch('/api/rates?base=EUR'),
+          fetch('/api/subscriptions'), fetch('/api/health'), fetch('/api/rates?base=MXN'), fetch('/api/health')
+        ]);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Generar tráfico de prueba';
+        refresh();
+      }
+    });
+
+    refresh();
+    setInterval(refresh, 3000);
+  </script>
+</body>
+</html>

@@ -10,6 +10,10 @@
     "start": "node server.js",
     "dev": "node --watch server.js",
     "test": "node test-api.js",
+    "perf:local": "node scripts/perf-test.js --local --requests=40",
+    "perf:prod": "node scripts/perf-test.js --url=https://recurrente-mobile-api.onrender.com --requests=60 --out=documentacion/resultados-rendimiento.json",
+    "deploy:staging": "node scripts/deploy.js staging",
+    "deploy:prod": "node scripts/deploy.js production",
     "cap:sync": "npx cap sync android",
     "cap:open": "npx cap open android"
   },

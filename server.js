@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { createDatabase } = require('./db');
+const monitor = require('./monitoring');
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -648,7 +649,13 @@ function readBody(req) {
 }
 
 function serveStatic(req, res, pathname) {
-  let rel = pathname === '/' ? '/index.html' : (pathname === '/db' || pathname === '/db/') ? '/db-viewer.html' : pathname;
+  let rel = pathname === '/'
+    ? '/index.html'
+    : (pathname === '/db' || pathname === '/db/')
+      ? '/db-viewer.html'
+      : (pathname === '/monitor' || pathname === '/monitor/')
+        ? '/monitor.html'
+        : pathname;
   try { rel = decodeURIComponent(rel); } catch { return sendJSON(res, 400, { error: 'Ruta inválida.' }); }
   const safePath = path.normalize(rel).replace(/^(\.\.[/\\])+/, '');
   const fullPath = path.join(PUBLIC_DIR, safePath);
@@ -706,12 +713,20 @@ async function handleAPI(req, res, url) {
         status: 'ok',
         service: 'recurrente-mobile-api',
         version: '3.1.0',
+        environment: process.env.APP_ENV || (process.env.RENDER ? 'production' : 'development'),
         database: db.engine,
         persistent: db.engine === 'postgresql',
         users: Number(uRow?.c || 0),
         subscriptions: Number(sRow?.c || 0),
         timestamp: new Date().toISOString()
       });
+    }
+
+    if (method === 'GET' && pathname === '/api/metrics') {
+      return sendJSON(res, 200, monitor.getMetricsSnapshot({
+        database: db.engine,
+        persistent: db.engine === 'postgresql'
+      }));
     }
 
     if (method === 'GET' && pathname === '/api/rates') {
@@ -1049,6 +1064,7 @@ async function handleAPI(req, res, url) {
 const server = http.createServer((req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    monitor.trackRequest(req, res, url.pathname);
     if (url.pathname.startsWith('/api/')) {
       return handleAPI(req, res, url);
     }

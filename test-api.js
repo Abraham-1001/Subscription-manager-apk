@@ -53,11 +53,24 @@ async function run() {
       assert.equal(converted, 'SELECT * FROM users WHERE email = $1 AND id = $2 LIMIT $3');
     });
 
-    await test('GET /api/health responde OK (versión 3.1.0)', async () => {
+    await test('GET /api/health responde OK (versión 3.1.0) y expone header X-Trace-Id', async () => {
       const r = await req(BASE, '/api/health');
       assert.equal(r.status, 200);
       assert.equal(r.json.status, 'ok');
       assert.equal(r.json.version, '3.1.0');
+      assert.ok(r.headers.get('x-trace-id'), 'Debe incluir X-Trace-Id para trazabilidad');
+    });
+
+    await test('GET /api/metrics expone CPU, memoria, latencia, disponibilidad, tráfico, trazas y logs', async () => {
+      const r = await req(BASE, '/api/metrics');
+      assert.equal(r.status, 200);
+      assert.ok(typeof r.json.cpu.percent === 'number');
+      assert.ok(typeof r.json.memory.rssMb === 'number');
+      assert.ok(typeof r.json.latency.p95Ms === 'number');
+      assert.ok(typeof r.json.availability.uptimePct === 'number');
+      assert.ok(r.json.traffic.totalRequests >= 1);
+      assert.ok(Array.isArray(r.json.traces));
+      assert.ok(Array.isArray(r.json.logs));
     });
 
     await test('Archivos PWA eliminados: /manifest.json y /sw.js devuelven 404', async () => {
