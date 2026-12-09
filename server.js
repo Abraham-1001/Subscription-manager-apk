@@ -704,7 +704,12 @@ async function handleAPI(req, res, url) {
 
   try {
     /* ---------- Endpoints públicos ---------- */
-    if (method === 'GET' && pathname === '/api/health') {
+    if ((method === 'GET' || method === 'HEAD') && pathname === '/api/health') {
+      if (method === 'HEAD') {
+        setSecurityHeaders(res);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        return res.end();
+      }
       const [uRow, sRow] = await Promise.all([
         db.get('SELECT COUNT(*) AS c FROM users'),
         db.get('SELECT COUNT(*) AS c FROM subscriptions')

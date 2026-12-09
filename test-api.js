@@ -53,12 +53,15 @@ async function run() {
       assert.equal(converted, 'SELECT * FROM users WHERE email = $1 AND id = $2 LIMIT $3');
     });
 
-    await test('GET /api/health responde OK (versión 3.1.0) y expone header X-Trace-Id', async () => {
+    await test('GET y HEAD /api/health responden 200 OK (compatible con UptimeRobot) y exponen X-Trace-Id', async () => {
       const r = await req(BASE, '/api/health');
       assert.equal(r.status, 200);
       assert.equal(r.json.status, 'ok');
       assert.equal(r.json.version, '3.1.0');
       assert.ok(r.headers.get('x-trace-id'), 'Debe incluir X-Trace-Id para trazabilidad');
+
+      const h = await fetch(`${BASE}/api/health`, { method: 'HEAD' });
+      assert.equal(h.status, 200);
     });
 
     await test('GET /api/metrics expone CPU, memoria, latencia, disponibilidad, tráfico, trazas y logs', async () => {
